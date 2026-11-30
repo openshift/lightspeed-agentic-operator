@@ -17,6 +17,8 @@ step()  { echo "[alerts-adapter] $*"; }
 step "Deleting alerts adapter resources"
 
 oc delete deployment "${ADAPTER_NAME}" -n "${NAMESPACE}" --ignore-not-found
+oc delete service "${ADAPTER_NAME}" -n "${NAMESPACE}" --ignore-not-found
+oc delete secret "${ADAPTER_NAME}-tls" -n "${NAMESPACE}" --ignore-not-found
 oc delete configmap alerts-adapter-config -n "${NAMESPACE}" --ignore-not-found
 oc delete sa "${ADAPTER_NAME}" -n "${NAMESPACE}" --ignore-not-found
 oc delete rolebinding "${ADAPTER_NAME}-agenticruns" -n "${NAMESPACE}" --ignore-not-found ||
