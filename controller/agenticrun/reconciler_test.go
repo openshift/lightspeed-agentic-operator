@@ -317,6 +317,12 @@ func (ta *testAgentCaller) Escalate(ctx context.Context, run *agenticv1alpha1.Ag
 	return nil
 }
 
+func (ta *testAgentCaller) ReleaseSpokeRunAccess(context.Context, *agenticv1alpha1.AgenticRun) error {
+	return nil
+}
+func (ta *testAgentCaller) ReleaseSandboxWorkloads(ctx context.Context, run *agenticv1alpha1.AgenticRun, z bool) error {
+	return ta.ReleaseSandboxes(ctx, run, z)
+}
 func (ta *testAgentCaller) ReleaseSandboxes(_ context.Context, _ *agenticv1alpha1.AgenticRun, _ bool) error {
 	ta.releaseAllCount++
 	return nil
@@ -1274,6 +1280,12 @@ func (r *deadlineAdvancingReader) List(ctx context.Context, _ client.ObjectList,
 }
 
 func TestKnownRemoteEvidenceCannotConfirmHubOnlyCleanup(t *testing.T) {
+	for _, inventoryOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inventoryOnly=%t", inventoryOnly), func(t *testing.T) { testKnownRemoteEvidence(t, inventoryOnly) })
+	}
+}
+
+func testKnownRemoteEvidence(t *testing.T, inventoryOnly bool) {
 	start := time.Unix(3_500_000, 0).UTC()
 	now := start.Add(time.Second)
 	run := testAgenticRun()
@@ -1288,6 +1300,11 @@ func TestKnownRemoteEvidenceCannotConfirmHubOnlyCleanup(t *testing.T) {
 	run.Status.Steps.Analysis.Sandbox = agenticv1alpha1.SandboxInfo{
 		ClaimName: "remote-analysis-claim",
 		Namespace: "spoke-namespace",
+	}
+	if inventoryOnly {
+		run.Status.Conditions = nil
+		run.Status.Steps.Analysis.Sandbox = agenticv1alpha1.SandboxInfo{}
+		setTestInventory(t, run, spokeReaderInventory{"analysis": {spokeReaderBindingName(run.UID, "analysis", spokeTestRef("view"))}})
 	}
 	config := suspendedConfigAt(start, 11)
 	fc := fake.NewClientBuilder().
@@ -1325,6 +1342,16 @@ func TestKnownRemoteEvidenceCannotConfirmHubOnlyCleanup(t *testing.T) {
 		t.Fatalf("unverified remote cleanup was recorded successful: %+v", emergency)
 	}
 
+	if inventoryOnly {
+		base := got.DeepCopy()
+		delete(got.Annotations, spokeReaderAnnotation)
+		if err := fc.Patch(context.Background(), got, client.MergeFrom(base)); err != nil {
+			t.Fatal(err)
+		}
+		if len(RemoteExecutionEvidence(got)) == 0 {
+			t.Fatal("pruning erased suspension evidence")
+		}
+	}
 	now = start.Add(SuspensionStopWindow)
 	if _, err := reconcileOnce(r, run.Name); err != nil {
 		t.Fatalf("deadline remote outcome: %v", err)
@@ -1339,7 +1366,7 @@ func TestKnownRemoteEvidenceCannotConfirmHubOnlyCleanup(t *testing.T) {
 	if stopping := meta.FindStatusCondition(got.Status.Conditions, agenticv1alpha1.AgenticRunConditionStopping); stopping == nil || stopping.Reason != reasonTeardownFailed {
 		t.Fatalf("remote evidence did not produce final teardown failure: %+v", stopping)
 	}
-	if !hasRunSandboxInfo(got) {
+	if !inventoryOnly && !hasRunSandboxInfo(got) {
 		t.Fatal("unverified remote sandbox reference was cleared")
 	}
 	if emergency := meta.FindStatusCondition(got.Status.Conditions, agenticv1alpha1.AgenticRunConditionEmergencyStopped); emergency != nil && emergency.Status == metav1.ConditionTrue {

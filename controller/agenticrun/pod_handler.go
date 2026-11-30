@@ -563,6 +563,19 @@ func appendResultRef(run *agenticv1alpha1.AgenticRun, step, name string, outcome
 }
 
 func (r *AgenticRunReconciler) releaseSandbox(ctx context.Context, run *agenticv1alpha1.AgenticRun, step string) {
+	// Pod watches and timeout processing also release steps outside Reconcile.
+	if run.Spec.TargetCluster != "" && step == "execution" && executionReport(ctx) == nil {
+		report := &executionCleanupReport{}
+		ctx = context.WithValue(ctx, executionReportKey{}, report)
+		defer func() {
+			if err := report.persist(ctx, r, client.ObjectKeyFromObject(run), run.UID); err != nil {
+				logf.FromContext(ctx).Error(err, "report execution step RBAC cleanup")
+				if r.EventRecorder != nil {
+					r.EventRecorder.Eventf(run, corev1.EventTypeWarning, "SpokeCleanupStatusFailed", "Could not record spoke execution RBAC cleanup outcome: %v", err)
+				}
+			}
+		}()
+	}
 	if err := r.Agent.ReleaseSandbox(ctx, run, step); err != nil {
 		logf.FromContext(ctx).Error(err, "failed to release sandbox", LogKeyStep, step)
 	}

@@ -2,7 +2,10 @@ package agenticrun
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +13,8 @@ import (
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -596,19 +601,134 @@ func testSpokeRun() *agenticv1alpha1.AgenticRun {
 	}
 }
 
-// TestCreate_SpokeRun verifies that spoke runs create SA on spoke, request
-// a token, use "default" SA for the pod, bind result RBAC to "default",
-// and don't suppress automount.
-func TestCreate_SpokeRun(t *testing.T) {
-	origClient := NewClientFromConfig
+func TestCreate_SpokeRetryPreservesLaunchedSandbox(t *testing.T) {
+	for _, mode := range []string{"bare-pod", sandboxModeSandboxClaim} {
+		for _, owned := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/owned=%t", mode, owned), func(t *testing.T) {
+				run := testSpokeRun()
+				name := "ls-analysis-" + string(run.UID)
+				var obj client.Object = &corev1.Pod{}
+				if mode == sandboxModeSandboxClaim {
+					u := &unstructured.Unstructured{}
+					u.SetGroupVersionKind(smClaimGVK)
+					obj = u
+				}
+				obj.SetUID("live-uid")
+				obj.SetName(name)
+				obj.SetNamespace(run.Namespace)
+				obj.SetLabels(map[string]string{LabelRun: string(run.UID), LabelStep: "analysis"})
+				if owned {
+					obj.SetOwnerReferences([]metav1.OwnerReference{agenticRunOwnerRef(run)})
+				}
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: inputConfigMapName("analysis", string(run.UID)), Namespace: run.Namespace}}
+				rbacMeta := metav1.ObjectMeta{Name: resultRoleName(string(run.UID), "analysis"), Namespace: run.Namespace}
+				role := &rbacv1.Role{ObjectMeta: rbacMeta}
+				binding := &rbacv1.RoleBinding{ObjectMeta: rbacMeta}
+				hub := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(run, obj, cm, role, binding).Build()
+				m := newTestSandboxManager(hub, testCache(t, mode))
+				got, err := m.Create(context.Background(), run, "analysis", nil, nil, nil, 0, nil)
+				if owned && (err != nil || got != name) || !owned && (err == nil || !strings.Contains(err.Error(), "ownership")) {
+					t.Fatalf("name=%q err=%v", got, err)
+				}
+				if owned {
+					for _, dep := range []client.Object{cm, role, binding} {
+						if err := hub.Get(context.Background(), client.ObjectKeyFromObject(dep), dep); err != nil {
+							t.Fatal(err)
+						}
+						refs := dep.GetOwnerReferences()
+						if len(refs) != 1 || refs[0].UID != obj.GetUID() {
+							t.Fatalf("%T owners: %v", dep, refs)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestReconcile_SpokeReaderCollision(t *testing.T) {
+	run := testAgenticRun()
+	run.UID = "run-uid"
+	run.Spec.TargetCluster = "test-spoke"
+	secret := testSpokeKubeconfigSecret()
+	secret.Namespace = run.Namespace
+	ref := spokeTestRef("pods")
+	name := spokeReaderBindingName(run.UID, "analysis", ref)
+	foreign := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{LabelRun: "foreign", LabelComponent: "reader-rbac", LabelStep: "analysis"}}, Subjects: []rbacv1.Subject{expectedReaderSubject(run, "analysis", spokeManagedNamespace)}, RoleRef: ref}
+	remote := fake.NewClientBuilder().WithObjects(foreign, spokeTestRole("pods", "", "pods", "get"), spokeTestBinding("seed", "pods")).Build()
+	before := &rbacv1.ClusterRoleBinding{}
+	if err := remote.Get(t.Context(), client.ObjectKey{Name: name}, before); err != nil {
+		t.Fatal(err)
+	}
+	orig, origCS := newSpokeAccessFromConfig, NewClientsetFromConfig
+	defer func() { newSpokeAccessFromConfig, NewClientsetFromConfig = orig, origCS }()
+	newSpokeAccessFromConfig = func(*rest.Config) (*SpokeAccess, error) { return fakeSpokeAccess(remote), nil }
+	NewClientsetFromConfig = func(*rest.Config) (kubernetes.Interface, error) { t.Fatal("attempted token request"); return nil, nil }
+	attempts := 0
+	hub := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(append(defaultObjects(), run, secret)...).WithStatusSubresource(run, &agenticv1alpha1.AnalysisResult{}).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		switch obj.(type) {
+		case *corev1.Pod, *unstructured.Unstructured:
+			t.Fatal("attempted workload launch")
+		}
+		return c.Create(ctx, obj, opts...)
+	}, SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+		if r, ok := obj.(*agenticv1alpha1.AgenticRun); ok {
+			cond := meta.FindStatusCondition(r.Status.Conditions, agenticv1alpha1.AgenticRunConditionAnalyzed)
+			if cond != nil && cond.Reason == "SpokeReaderBindingCollision" {
+				attempts++
+				if attempts == 1 {
+					live := run.DeepCopy()
+					if err := c.Get(ctx, client.ObjectKeyFromObject(run), live); err != nil {
+						t.Fatal(err)
+					}
+					live.Labels = map[string]string{"concurrent": "write"}
+					if err := c.Update(ctx, live); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+		return c.SubResource(sub).Patch(ctx, obj, p, opts...)
+	}}).Build()
+	mgr := newTestSandboxManager(hub, testCache(t, "bare-pod"))
+	mgr.namespace = run.Namespace
+	r := &AgenticRunReconciler{Client: hub, APIReader: hub, Namespace: run.Namespace, Agent: &SandboxAgentCaller{Sandbox: mgr, K8sClient: hub, APIReader: hub, Namespace: run.Namespace}}
+	mustReconcile(t, r, run.Name)
+	live, err := getAgenticRun(r, run.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cond := meta.FindStatusCondition(live.Status.Conditions, agenticv1alpha1.AgenticRunConditionAnalyzed)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != "SpokeReaderBindingCollision" || !strings.Contains(cond.Message, name) || !strings.Contains(cond.Message, run.Spec.TargetCluster) || attempts != 2 {
+		t.Fatalf("collision condition: %+v, writes %d", cond, attempts)
+	}
+	if !slices.Contains(live.Finalizers, rbacCleanupFinalizer) {
+		t.Fatal("missing cleanup finalizer before deletion")
+	}
+	if err := hub.Delete(t.Context(), live); err != nil {
+		t.Fatal(err)
+	}
+	mustReconcile(t, r, run.Name)
+	live, err = getAgenticRun(r, run.Name)
+	if client.IgnoreNotFound(err) != nil || (err == nil && slices.Contains(live.Finalizers, rbacCleanupFinalizer)) {
+		t.Fatalf("cleanup finalizer not released: %v, %v", live.Finalizers, err)
+	}
+	if err := remote.Get(context.Background(), client.ObjectKey{Name: name}, foreign); err != nil || !reflect.DeepEqual(before, foreign) {
+		t.Fatal("foreign grant mutated", err)
+	}
+}
+
+func setupSpokeForLaunch(t *testing.T) (client.Client, []*rbacv1.ClusterRoleBinding, *k8sfake.Clientset) {
+	t.Helper()
+	origClient := newSpokeAccessFromConfig
 	origClientset := NewClientsetFromConfig
 
 	// Spoke fake client with source reader CRBs.
 	srcBindings := spokeReaderBindings()
 	spokeFC := fake.NewClientBuilder().WithScheme(testScheme()).
-		WithObjects(srcBindings[0], srcBindings[1]).Build()
-	NewClientFromConfig = func(cfg *rest.Config) (client.Client, error) {
-		return spokeFC, nil
+		WithObjects(srcBindings[0], srcBindings[1], spokeTestRole(srcBindings[0].RoleRef.Name, "", "pods", "get"), spokeTestRole(srcBindings[1].RoleRef.Name, "", "pods", "get")).Build()
+	newSpokeAccessFromConfig = func(cfg *rest.Config) (*SpokeAccess, error) {
+		return fakeSpokeAccess(spokeFC), nil
 	}
 
 	// Fake clientset for TokenRequest.
@@ -622,10 +742,297 @@ func TestCreate_SpokeRun(t *testing.T) {
 		return cs, nil
 	}
 	t.Cleanup(func() {
-		NewClientFromConfig = origClient
+		newSpokeAccessFromConfig = origClient
 		NewClientsetFromConfig = origClientset
 	})
 
+	return spokeFC, srcBindings, cs
+}
+
+func TestCreate_SpokeReaderAlreadyExistsThenNotFound(t *testing.T) {
+	remote, _, tokens := setupSpokeForLaunch(t)
+	ctx := t.Context()
+	run := testSpokeRun()
+	prior := spokeReaderInventory{"verification": {spokeReaderBindingName(run.UID, "verification", spokeTestRef("pods"))}}
+	setTestInventory(t, run, prior)
+	hub := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(testSpokeKubeconfigSecret(), run).Build()
+	m := newTestSandboxManager(hub, testCache(t, "bare-pod"))
+	spoke := fakeSpokeAccess(remote)
+	create := spoke.CreateReaderBindingOnce
+	spoke.CreateReaderBindingOnce = func(_ context.Context, b *rbacv1.ClusterRoleBinding) error {
+		// The conflicting binding disappears before the verification GET.
+		spoke.CreateReaderBindingOnce = create
+		return apierrors.NewAlreadyExists(rbacv1.Resource("clusterrolebindings"), b.Name)
+	}
+	newSpokeAccessFromConfig = func(*rest.Config) (*SpokeAccess, error) { return spoke, nil }
+	launch := func() error {
+		_, err := m.Create(ctx, run, "analysis", testSMAgent(), testLLMForManager(), nil, 0, nil)
+		return err
+	}
+	if err := launch(); !apierrors.IsNotFound(err) || len(tokens.Actions()) != 0 {
+		t.Fatalf("first setup: %v; token requests: %v", err, tokens.Actions())
+	}
+	if err := hub.Get(ctx, client.ObjectKeyFromObject(run), run); err != nil {
+		t.Fatal(err)
+	}
+	if inv, err := readSpokeReaderInventory(run); err != nil || !reflect.DeepEqual(inv, prior) {
+		t.Fatalf("inventory=%v, want %v: %v", inv, prior, err)
+	}
+	if err := launch(); err != nil || len(tokens.Actions()) != 1 {
+		t.Fatalf("second setup: %v; token requests: %v", err, tokens.Actions())
+	}
+}
+
+func TestCreate_SpokeReaderLateCommit(t *testing.T) {
+	_, _, tokens := setupSpokeForLaunch(t)
+	ctx := context.Background()
+	run := testSpokeRun()
+	hub := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(testSpokeKubeconfigSecret(), run).Build()
+	m := newTestSandboxManager(hub, testCache(t, "bare-pod"))
+	role := spokeTestRole("custom", "", "pods", "get")
+	remote := fake.NewClientBuilder().WithObjects(role, spokeTestBinding("source", role.Name)).Build()
+	var late *rbacv1.ClusterRoleBinding
+	newSpokeAccessFromConfig = func(*rest.Config) (*SpokeAccess, error) {
+		return fakeSpokeAccess(interceptor.NewClient(remote, interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if b, ok := obj.(*rbacv1.ClusterRoleBinding); ok && b.RoleRef.Name == role.Name {
+				late = b.DeepCopy()
+				return context.DeadlineExceeded
+			}
+			return c.Create(ctx, obj, opts...)
+		}})), nil
+	}
+	launch := func() {
+		if _, err := m.Create(ctx, run, "analysis", testSMAgent(), testLLMForManager(), nil, 0, nil); err == nil {
+			t.Fatal("unexpected successful launch")
+		}
+	}
+	launch() // rollback sees NotFound before the server commits
+	if late == nil {
+		t.Fatal("no binding attempted")
+	}
+	role.Rules[0].Verbs = []string{"patch"}
+	if err := remote.Update(ctx, role); err != nil {
+		t.Fatal(err)
+	}
+	// A different eligible source is not enough to launch: the obsolete
+	// grant might still appear and give the new token unintended access.
+	for _, obj := range []client.Object{spokeTestRole("safe", "", "pods", "list"), spokeTestBinding("other-source", "safe")} {
+		if err := remote.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	launch()
+	if len(tokens.Actions()) != 0 {
+		t.Fatalf("issued token with unresolved obsolete grant: %v", tokens.Actions())
+	}
+	if err := remote.Create(ctx, late); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Delete(ctx, spokeTestBinding("other-source", "safe")); err != nil {
+		t.Fatal(err)
+	}
+	launch() // no eligible source; cleanup must still find the late grant by name
+	if err := remote.Get(ctx, client.ObjectKeyFromObject(late), late); !apierrors.IsNotFound(err) || len(tokens.Actions()) != 0 {
+		t.Fatalf("late grant: %v; token requests: %v", err, tokens.Actions())
+	}
+}
+
+func TestCreate_SpokeAcceptedTimeout(t *testing.T) {
+	for _, mode := range []string{"bare-pod", sandboxModeSandboxClaim} {
+		t.Run(mode, func(t *testing.T) {
+			_, _, cs := setupSpokeForLaunch(t)
+			run := testSpokeRun()
+			name := "ls-analysis-" + string(run.UID)
+			ctx := context.Background()
+			launches := 0
+			hub := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(testSpokeKubeconfigSecret(), run).WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				_, pod := obj.(*corev1.Pod)
+				if pod || obj.GetObjectKind().GroupVersionKind() == smClaimGVK {
+					launches++
+					obj.SetUID("accepted-uid")
+					if err := c.Create(ctx, obj, opts...); err != nil {
+						return err
+					}
+					return context.DeadlineExceeded
+				}
+				return c.Create(ctx, obj, opts...)
+			}}).Build()
+			m := newTestSandboxManager(hub, testCache(t, mode))
+			for range 2 {
+				got, err := m.Create(ctx, run, "analysis", testSMAgent(), testLLMForManager(), nil, 0, nil)
+				if got != name || err != nil {
+					t.Fatalf("name=%q err=%v", got, err)
+				}
+				for _, dep := range []client.Object{&corev1.ConfigMap{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+					key := client.ObjectKey{Namespace: run.Namespace, Name: resultRoleName(string(run.UID), "analysis")}
+					if _, ok := dep.(*corev1.ConfigMap); ok {
+						key.Name = inputConfigMapName("analysis", string(run.UID))
+					}
+					if err := hub.Get(ctx, key, dep); err != nil {
+						t.Fatal(err)
+					}
+					refs := dep.GetOwnerReferences()
+					if len(refs) != 1 || refs[0].UID != "accepted-uid" {
+						t.Fatalf("%T owners: %v", dep, refs)
+					}
+				}
+			}
+			if launches != 1 || len(cs.Actions()) != 1 {
+				t.Fatalf("launches=%d token actions=%v", launches, cs.Actions())
+			}
+		})
+	}
+}
+
+func TestSpokeRevisionWaitsForWorkloadDeletion(t *testing.T) {
+	for _, mode := range []string{"bare-pod", sandboxModeSandboxClaim} {
+		t.Run(mode, func(t *testing.T) {
+			setupSpokeForLaunch(t)
+			ctx := context.Background()
+			run := testSpokeRun()
+			run.Generation = 2
+			name := "ls-analysis-" + string(run.UID)
+			run.Status.Steps.Analysis.Sandbox.ClaimName = name
+			var old client.Object = &corev1.Pod{}
+			if mode == sandboxModeSandboxClaim {
+				claim := &unstructured.Unstructured{}
+				claim.SetGroupVersionKind(smClaimGVK)
+				old = claim
+			}
+			old.SetName(name)
+			old.SetNamespace(run.Namespace)
+			old.SetUID("previous")
+			old.SetLabels(map[string]string{LabelRun: string(run.UID), LabelStep: "analysis"})
+			old.SetOwnerReferences([]metav1.OwnerReference{agenticRunOwnerRef(run)})
+			old.SetFinalizers([]string{"test/wait"})
+			sawDeleting := false
+			hub := fake.NewClientBuilder().WithScheme(testScheme()).WithStatusSubresource(run).WithObjects(run, old, testSpokeKubeconfigSecret()).WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				err := c.Get(ctx, key, obj, opts...)
+				if err == nil && obj.GetUID() == "previous" && !obj.GetDeletionTimestamp().IsZero() {
+					sawDeleting = true
+					// Complete deletion, but return the terminating snapshot to the caller.
+					copy := obj.DeepCopyObject().(client.Object)
+					copy.SetFinalizers(nil)
+					if err := c.Update(ctx, copy); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return err
+			}}).Build()
+			if err := hub.Delete(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			if err := hub.Get(ctx, client.ObjectKeyFromObject(run), run); err != nil {
+				t.Fatal(err)
+			}
+			mgr := newTestSandboxManager(hub, testCache(t, mode))
+			mgr.deletionTimeout = 10 * time.Second
+			r := &AgenticRunReconciler{Client: hub, APIReader: hub, Namespace: run.Namespace, Agent: &SandboxAgentCaller{Sandbox: mgr, K8sClient: hub, APIReader: hub, Namespace: run.Namespace}}
+			if _, err := r.handleRevision(ctx, run, &resolvedWorkflow{Analysis: resolvedStep{Agent: testSMAgent(), LLM: testLLMForManager()}}); err != nil {
+				t.Fatal(err)
+			}
+			replacement := old.DeepCopyObject().(client.Object)
+			if err := hub.Get(ctx, client.ObjectKeyFromObject(old), replacement); err != nil || !sawDeleting || !metav1.IsControlledBy(replacement, run) || replacement.GetUID() == "previous" {
+				t.Fatalf("missing replacement analysis workload: %v", err)
+			}
+		})
+	}
+}
+
+func TestSpokeDeletionWaitStopsWithoutLaunching(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopped=%t", stopped), func(t *testing.T) {
+			run := testSpokeRun()
+			now := metav1.Now()
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ls-analysis-" + string(run.UID), Namespace: run.Namespace, Labels: map[string]string{LabelRun: string(run.UID), LabelStep: "analysis"}, OwnerReferences: []metav1.OwnerReference{agenticRunOwnerRef(run)}, DeletionTimestamp: &now, Finalizers: []string{"test/wait"}}}
+			hub := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(run, pod).WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				err := c.Get(ctx, key, obj, opts...)
+				if _, ok := obj.(*corev1.Pod); ok && err == nil && stopped {
+					config := &agenticv1alpha1.AgenticOLSConfig{ObjectMeta: metav1.ObjectMeta{Name: "cluster"}}
+					config.Spec.Suspended = true
+					if err := c.Create(ctx, config); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return err
+			}}).Build()
+			m := newTestSandboxManager(hub, testCache(t, "bare-pod"))
+			m.deletionTimeout = 50 * time.Millisecond
+			want := context.DeadlineExceeded
+			if stopped {
+				m.deletionTimeout = 10 * time.Second
+				want = errStopAccepted
+			}
+			name, err := m.Create(context.Background(), run, "analysis", nil, nil, nil, 0, nil)
+			if name != "" || !errors.Is(err, want) {
+				t.Fatalf("name=%q err=%v, want %v", name, err, want)
+			}
+		})
+	}
+}
+
+func TestSpokeRollbackRequiresDefinitiveRejectionAndAbsence(t *testing.T) {
+	for _, outcome := range []string{"rejected", "lookup-timeout", "late-commit"} {
+		t.Run(outcome, func(t *testing.T) {
+			remote, sources, cs := setupSpokeForLaunch(t)
+			run := testSpokeRun()
+			var pending *corev1.Pod
+			lateCommit := false
+			hub := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(run, testSpokeKubeconfigSecret()).WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if pod, ok := obj.(*corev1.Pod); ok {
+						pending = pod.DeepCopy()
+						if outcome == "rejected" {
+							return apierrors.NewBadRequest("invalid workload")
+						}
+						return context.DeadlineExceeded
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					err := c.Get(ctx, key, obj, opts...)
+					if _, ok := obj.(*corev1.Pod); ok && pending != nil && apierrors.IsNotFound(err) {
+						switch outcome {
+						case "lookup-timeout":
+							return context.DeadlineExceeded
+						case "late-commit":
+							pending.SetUID("late")
+							if err := c.Create(ctx, pending); err != nil {
+								t.Fatal(err)
+							}
+							lateCommit = true
+						}
+					}
+					return err
+				},
+			}).Build()
+			m := newTestSandboxManager(hub, testCache(t, "bare-pod"))
+			ctx := context.Background()
+			if _, err := m.Create(ctx, run, "analysis", testSMAgent(), testLLMForManager(), nil, 0, nil); err == nil || pending == nil {
+				t.Fatalf("pending=%v err=%v", pending, err)
+			}
+			check := func(err error) {
+				t.Helper()
+				if (err == nil) != (outcome != "rejected") || client.IgnoreNotFound(err) != nil {
+					t.Fatalf("unexpected dependency lookup: %v", err)
+				}
+			}
+			check(hub.Get(ctx, client.ObjectKey{Name: sandboxKubeconfigSecretName(string(run.UID), "analysis"), Namespace: run.Namespace}, &corev1.Secret{}))
+			if outcome == "late-commit" {
+				got, err := m.Create(ctx, run, "analysis", testSMAgent(), testLLMForManager(), nil, 0, nil)
+				if !lateCommit || err != nil || got != pending.Name || len(cs.Actions()) != 1 {
+					t.Fatalf("late commit=%v, retry name=%q err=%v tokens=%d", lateCommit, got, err, len(cs.Actions()))
+				}
+			}
+			for _, source := range sources {
+				check(remote.Get(ctx, client.ObjectKey{Name: spokeReaderBindingName(run.UID, "analysis", source.RoleRef)}, &rbacv1.ClusterRoleBinding{}))
+			}
+		})
+	}
+}
+
+func TestCreate_SpokeRun(t *testing.T) {
+	spokeFC, srcBindings, _ := setupSpokeForLaunch(t)
 	cache := testCache(t, "bare-pod")
 	hubFC := fake.NewClientBuilder().WithScheme(testScheme()).
 		WithObjects(testReaderCRB(), testSpokeKubeconfigSecret()).Build()
@@ -652,8 +1059,8 @@ func TestCreate_SpokeRun(t *testing.T) {
 	}
 
 	// Per-run CRBs should exist on spoke.
-	for i := range spokeReaderBindingNames {
-		crbName := perRunCRBName(string(run.UID), "analysis", i)
+	for _, source := range srcBindings {
+		crbName := spokeReaderBindingName(run.UID, "analysis", source.RoleRef)
 		var crb rbacv1.ClusterRoleBinding
 		if err := spokeFC.Get(context.Background(), types.NamespacedName{Name: crbName}, &crb); err != nil {
 			t.Fatalf("per-run CRB %s not found on spoke: %v", crbName, err)
@@ -769,14 +1176,14 @@ func TestCreate_SpokeRun(t *testing.T) {
 // kubeconfig Secret already exists (retry scenario), Create refreshes its
 // data with the new token and rejects Secrets owned by a different run.
 func TestCreate_SpokeRun_KubeconfigSecretAlreadyExists(t *testing.T) {
-	origClient := NewClientFromConfig
+	origClient := newSpokeAccessFromConfig
 	origClientset := NewClientsetFromConfig
 
 	srcBindings := spokeReaderBindings()
 	spokeFC := fake.NewClientBuilder().WithScheme(testScheme()).
-		WithObjects(srcBindings[0], srcBindings[1]).Build()
-	NewClientFromConfig = func(cfg *rest.Config) (client.Client, error) {
-		return spokeFC, nil
+		WithObjects(srcBindings[0], srcBindings[1], spokeTestRole(srcBindings[0].RoleRef.Name, "", "pods", "get"), spokeTestRole(srcBindings[1].RoleRef.Name, "", "pods", "get")).Build()
+	newSpokeAccessFromConfig = func(cfg *rest.Config) (*SpokeAccess, error) {
+		return fakeSpokeAccess(spokeFC), nil
 	}
 
 	cs := k8sfake.NewSimpleClientset()
@@ -789,7 +1196,7 @@ func TestCreate_SpokeRun_KubeconfigSecretAlreadyExists(t *testing.T) {
 		return cs, nil
 	}
 	t.Cleanup(func() {
-		NewClientFromConfig = origClient
+		newSpokeAccessFromConfig = origClient
 		NewClientsetFromConfig = origClientset
 	})
 
@@ -865,13 +1272,13 @@ func TestCreate_SpokeRun_KubeconfigSecretAlreadyExists(t *testing.T) {
 }
 
 func TestRelease_SpokeRun_CleansUpSpoke(t *testing.T) {
-	origClient := NewClientFromConfig
+	origClient := newSpokeAccessFromConfig
 
 	// Pre-populate the spoke with SA + per-run CRBs.
 	run := testSpokeRun()
 	saName := sandboxSAName(run, "analysis")
 	spokeSA := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{Name: saName, Namespace: spokeManagedNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: saName, Namespace: spokeManagedNamespace, Labels: spokeLabels(string(run.UID), run.Name, run.Spec.TargetCluster, "analysis-sa")},
 	}
 	spokeCRBs := spokeReaderBindings()
 	// Create per-run CRBs (as addReaderSubjectOnSpoke would have done).
@@ -894,10 +1301,10 @@ func TestRelease_SpokeRun_CleansUpSpoke(t *testing.T) {
 	spokeFC := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(
 		spokeCRBs[0], spokeCRBs[1], spokeSA, perRunCRB0, perRunCRB1,
 	).Build()
-	NewClientFromConfig = func(cfg *rest.Config) (client.Client, error) {
-		return spokeFC, nil
+	newSpokeAccessFromConfig = func(cfg *rest.Config) (*SpokeAccess, error) {
+		return fakeSpokeAccess(spokeFC), nil
 	}
-	t.Cleanup(func() { NewClientFromConfig = origClient })
+	t.Cleanup(func() { newSpokeAccessFromConfig = origClient })
 
 	cache := testCache(t, "bare-pod")
 	hubFC := fake.NewClientBuilder().WithScheme(testScheme()).
@@ -914,32 +1321,28 @@ func TestRelease_SpokeRun_CleansUpSpoke(t *testing.T) {
 		t.Fatalf("create hub pod: %v", err)
 	}
 
-	spoke := &SpokeAccess{Client: spokeFC, Namespace: spokeManagedNamespace}
-	if err := mgr.Release(context.Background(), run, "analysis", spoke, false); err != nil {
+	spoke := fakeSpokeAccess(spokeFC)
+	if err := mgr.Release(context.Background(), seedSandboxRun(t, mgr, run), "analysis", spoke, false); err != nil {
 		t.Fatalf("Release failed: %v", err)
 	}
 
 	// SA should be deleted from spoke.
 	var sa corev1.ServiceAccount
-	if err := spokeFC.Get(context.Background(), types.NamespacedName{Name: saName, Namespace: spokeManagedNamespace}, &sa); err == nil {
-		t.Fatal("spoke SA should be deleted after Release")
+	if err := spokeFC.Get(context.Background(), types.NamespacedName{Name: saName, Namespace: spokeManagedNamespace}, &sa); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected NotFound for spoke SA %s after Release, got %v", saName, err)
 	}
 
 	// Per-run CRBs should be deleted.
-	for i := range spokeReaderBindingNames {
+	for i := range 2 {
 		crbName := perRunCRBName(string(run.UID), "analysis", i)
 		var crb rbacv1.ClusterRoleBinding
-		if err := spokeFC.Get(context.Background(), types.NamespacedName{Name: crbName}, &crb); err == nil {
-			t.Fatalf("per-run CRB %s should be deleted after Release", crbName)
+		if err := spokeFC.Get(context.Background(), types.NamespacedName{Name: crbName}, &crb); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected NotFound for per-run CRB %s after Release, got %v", crbName, err)
 		}
 	}
 
-	// Source CRBs should be untouched.
-	for _, name := range spokeReaderBindingNames {
-		var crb rbacv1.ClusterRoleBinding
-		if err := spokeFC.Get(context.Background(), types.NamespacedName{Name: name}, &crb); err != nil {
-			t.Fatalf("source CRB %s should still exist: %v", name, err)
-		}
+	for _, source := range spokeCRBs {
+		assertSourceGrantUnchanged(t, context.Background(), spokeFC, source)
 	}
 }
 

@@ -2,6 +2,7 @@ package agenticrun
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -90,7 +91,7 @@ func (r *AgenticRunReconciler) now() time.Time {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=create;delete;get;list;patch;update;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=create;delete;get;list;update;watch
 
-func (r *AgenticRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *AgenticRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, reconcileErr error) {
 	log := logf.FromContext(ctx)
 	if r.APIReader == nil {
 		return ctrl.Result{}, fmt.Errorf("uncached API reader is required by the run controller")
@@ -103,6 +104,16 @@ func (r *AgenticRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+
+	// Enable collection only on ordinary paths, not suspension release.
+	report := &executionCleanupReport{}
+	withReport := func() { ctx = context.WithValue(ctx, executionReportKey{}, report) }
+	uid := run.UID
+	defer func() {
+		if err := report.persist(ctx, r, req.NamespacedName, uid); err != nil {
+			reconcileErr = errors.Join(reconcileErr, fmt.Errorf("report spoke execution RBAC cleanup: %w", err))
+		}
+	}()
 
 	if !run.DeletionTimestamp.IsZero() {
 		if r.Audit != nil {
@@ -143,6 +154,7 @@ func (r *AgenticRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return ctrl.Result{}, nil
 		}
 
+		withReport()
 		if controllerutil.ContainsFinalizer(&run, rbacCleanupFinalizer) {
 			if err := r.Agent.ReleaseSandboxes(ctx, &run, false); err != nil {
 				return ctrl.Result{}, fmt.Errorf("release sandboxes during deletion: %w", err)
@@ -214,6 +226,7 @@ func (r *AgenticRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return result, nil
 	}
 
+	withReport()
 	// --- Configuration guard (wait for lightspeed-agentic-configuration ConfigMap) ---
 	var cfg *configuration.Config
 	if r.Config != nil {
@@ -224,35 +237,22 @@ func (r *AgenticRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	phase := agenticv1alpha1.DerivePhase(run.Status.Conditions)
-	skipTerminalCleanup := (run.Labels[terminalTTLLabel] == "true" && run.Status.DeleteAfter != nil) || (phase == agenticv1alpha1.AgenticRunPhaseFailed && preserveFailedSandbox(&run))
 
 	// --- Terminal phases ---
 	switch phase {
 	case agenticv1alpha1.AgenticRunPhaseCompleted:
 		revisable := isNoActionRequired(&run) || run.Spec.Execution.IsZero()
 		if !(revisable && needsRevision(&run)) {
-			if skipTerminalCleanup {
-				return ctrl.Result{}, nil
-			}
 			return r.handleTerminalCleanup(ctx, &run, phase, cfg.TerminalTTLDays)
 		}
 
 	case agenticv1alpha1.AgenticRunPhaseDenied,
 		agenticv1alpha1.AgenticRunPhaseEscalated,
 		agenticv1alpha1.AgenticRunPhaseEmergencyStopped:
-		if skipTerminalCleanup {
-			return ctrl.Result{}, nil
-		}
 		return r.handleTerminalCleanup(ctx, &run, phase, cfg.TerminalTTLDays)
 
 	case agenticv1alpha1.AgenticRunPhaseFailed:
 		if !(run.Spec.Execution.IsZero() && needsRevision(&run)) {
-			if skipTerminalCleanup {
-				return ctrl.Result{}, nil
-			}
-			if result, err := r.handleFailed(ctx, &run); err != nil {
-				return result, err
-			}
 			return r.handleTerminalCleanup(ctx, &run, phase, cfg.TerminalTTLDays)
 		}
 	}
@@ -445,13 +445,141 @@ func (r *AgenticRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // handleTerminalCleanup releases sandboxes, emits audit spans, and records the
 // fixed terminal deadline and label used by the hourly expiry sweep.
 func (r *AgenticRunReconciler) handleTerminalCleanup(ctx context.Context, run *agenticv1alpha1.AgenticRun, phase agenticv1alpha1.AgenticRunPhase, ceilingDays int32) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-	if hasSandboxClaims(run) {
-		if err := r.Agent.ReleaseSandboxes(ctx, run, false); err != nil {
-			log.Error(err, "sandbox cleanup failed at terminal phase")
+	preserved := phase == agenticv1alpha1.AgenticRunPhaseFailed && preserveFailedSandbox(run)
+	recorded := run.Labels[terminalTTLLabel] == "true" && run.Status.DeleteAfter != nil && run.Status.TerminalTime != nil
+	if !preserved && !recorded {
+		if hasSandboxClaims(run) {
+			if err := r.Agent.ReleaseSandboxWorkloads(ctx, run, false); err != nil {
+				logf.FromContext(ctx).Error(err, "sandbox cleanup failed at terminal phase")
+			}
+		} else if phase == agenticv1alpha1.AgenticRunPhaseFailed && run.Spec.TargetCluster == "" && run.Annotations[rbacNamespacesAnnotation] != "" {
+			// Local execution RBAC may predate the first sandbox reference.
+			if err := cleanupStepRBAC(ctx, nil, r.Client, r.Namespace, run, "execution"); err != nil {
+				logf.FromContext(ctx).Error(err, "RBAC cleanup on failure", LogKeyStep, "execution")
+			}
+		}
+		uid := run.UID
+		if result, err := r.handleTerminalRecord(ctx, run, phase, ceilingDays); err != nil || run.Status.TerminalTime == nil || run.UID != uid {
+			return result, err
 		}
 	}
-	return r.handleTerminalRecord(ctx, run, phase, ceilingDays)
+	if run.Spec.TargetCluster == "" {
+		return ctrl.Result{}, nil
+	}
+	if preserved && run.Annotations[terminalSpokeDebugStart] == "" {
+		// Preserved failures have no TTL timestamps. Persist a separate start
+		// before attempting cleanup so restart cannot extend the retry window.
+		if err := r.patchCleanupMarker(ctx, run, terminalSpokeDebugStart, r.now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return r.recoverTerminalSpokeAccess(ctx, run)
+}
+
+const (
+	terminalSpokeCleanupWindow = 10 * time.Minute
+	terminalSpokeDebugStart    = "agentic.openshift.io/spoke-reader-debug-cleanup-start"
+	terminalSpokeComplete      = "agentic.openshift.io/spoke-reader-terminal-cleanup-complete"
+	terminalSpokeExpired       = "agentic.openshift.io/spoke-reader-terminal-cleanup-expired"
+)
+
+func terminalSpokeStamp(run *agenticv1alpha1.AgenticRun) string {
+	if run.Status.TerminalTime != nil {
+		return run.Status.TerminalTime.UTC().Format(time.RFC3339Nano)
+	}
+	return run.Annotations[terminalSpokeDebugStart]
+}
+
+func (r *AgenticRunReconciler) recoverTerminalSpokeAccess(ctx context.Context, run *agenticv1alpha1.AgenticRun) (ctrl.Result, error) {
+	stamp := terminalSpokeStamp(run)
+	// A prior completion marker is not evidence that a subsequently reported
+	// collision was resolved. Require an actual execution RBAC pass.
+	if run.Annotations[terminalSpokeComplete] == stamp && run.Annotations[spokeReaderAnnotation] == "" && !meta.IsStatusConditionFalse(run.Status.Conditions, agenticv1alpha1.AgenticRunConditionSpokeExecutionRBACCleaned) {
+		return ctrl.Result{}, nil
+	}
+	start, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("parse terminal spoke cleanup start: %w", err)
+	}
+	deadline := start.Add(terminalSpokeCleanupWindow)
+	remaining := deadline.Sub(r.now())
+	if remaining > 0 {
+		passCtx, cancel := context.WithTimeout(ctx, remaining)
+		defer cancel()
+		if err := r.tryTerminalSpokeCleanup(passCtx, run, stamp); err == nil {
+			return ctrl.Result{}, nil
+		} else {
+			logf.FromContext(ctx).Error(err, "terminal spoke access cleanup pending")
+		}
+		if remaining = deadline.Sub(r.now()); remaining > 0 {
+			// Increase the delay with the age of this terminal episode. No
+			// process-local retry counter (or reset on restart) is needed.
+			delay := min(time.Minute, 5*time.Second+max(0, terminalSpokeCleanupWindow-remaining)/4)
+			return ctrl.Result{RequeueAfter: min(delay, remaining)}, nil
+		}
+		// A partial pass may have pruned names just before timing out.
+		// Claim the warning against the resulting version, not a stale one.
+		latest := &agenticv1alpha1.AgenticRun{}
+		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(run), latest); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if latest.UID != run.UID || terminalSpokeStamp(latest) != stamp {
+			return ctrl.Result{}, nil
+		}
+		run = latest
+	}
+	if report := executionReport(ctx); report != nil {
+		report.expiredStamp = stamp
+	}
+	if run.Annotations[terminalSpokeExpired] != stamp {
+		if err := r.patchCleanupMarker(ctx, run, terminalSpokeExpired, stamp); err != nil {
+			// The persisted deadline makes the retry hub-only.
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if r.EventRecorder != nil {
+			r.EventRecorder.Eventf(run, corev1.EventTypeWarning, "SpokeCleanupExpired", "Spoke access cleanup remains unresolved for %s after %s", run.Spec.TargetCluster, terminalSpokeCleanupWindow)
+		}
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *AgenticRunReconciler) tryTerminalSpokeCleanup(ctx context.Context, run *agenticv1alpha1.AgenticRun, stamp string) error {
+	// New inventory invalidates the previous pass, even if pruning it succeeds
+	// and only a legacy check subsequently fails.
+	if run.Annotations[terminalSpokeComplete] == stamp {
+		if err := r.patchCleanupMarker(ctx, run, terminalSpokeComplete, ""); err != nil {
+			return err
+		}
+	}
+	if err := r.Agent.ReleaseSpokeRunAccess(ctx, run); err != nil {
+		return err
+	}
+	// Pruning may have changed resourceVersion. Mark only this terminal episode,
+	// and only if the live inventory is still empty.
+	latest := &agenticv1alpha1.AgenticRun{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(run), latest); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if latest.UID != run.UID || terminalSpokeStamp(latest) != stamp {
+		return nil
+	}
+	if latest.Annotations[spokeReaderAnnotation] != "" {
+		return fmt.Errorf("spoke reader inventory remains after cleanup")
+	}
+	return r.patchCleanupMarker(ctx, latest, terminalSpokeComplete, stamp)
+}
+
+func (r *AgenticRunReconciler) patchCleanupMarker(ctx context.Context, run *agenticv1alpha1.AgenticRun, key, value string) error {
+	base := run.DeepCopy()
+	if run.Annotations == nil {
+		run.Annotations = map[string]string{}
+	}
+	if value == "" {
+		delete(run.Annotations, key)
+	} else {
+		run.Annotations[key] = value
+	}
+	return r.Patch(ctx, run, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 func (r *AgenticRunReconciler) handleSuspendedTerminalCleanup(ctx context.Context, run *agenticv1alpha1.AgenticRun, phase agenticv1alpha1.AgenticRunPhase, ceilingDays int32) (ctrl.Result, error) {
@@ -479,12 +607,15 @@ func (r *AgenticRunReconciler) handleTerminalRecord(ctx context.Context, run *ag
 		r.Audit.Cleanup(run)
 	}
 
-	if run.Status.TerminalTime == nil {
+	if run.Status.TerminalTime == nil || run.Status.DeleteAfter == nil {
 		days := ceilingDays
 		if run.Spec.TerminalTTL != nil && *run.Spec.TerminalTTL < days {
 			days = *run.Spec.TerminalTTL
 		}
-		now := metav1.Now()
+		now := metav1.NewTime(r.now())
+		if run.Status.TerminalTime != nil {
+			now = *run.Status.TerminalTime
+		}
 		deadline := metav1.NewTime(now.Time.UTC().AddDate(0, 0, int(days)))
 		base := run.DeepCopy()
 		run.Status.TerminalTime = &now

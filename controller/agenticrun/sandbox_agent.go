@@ -2,6 +2,7 @@ package agenticrun
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -214,18 +215,47 @@ func (s *SandboxAgentCaller) ReleaseSandbox(ctx context.Context, run *agenticv1a
 }
 
 func (s *SandboxAgentCaller) ReleaseSandboxes(ctx context.Context, run *agenticv1alpha1.AgenticRun, zeroGrace bool) error {
-	log := logf.FromContext(ctx)
-	var firstErr error
+	hubErr := s.ReleaseSandboxWorkloads(ctx, run, zeroGrace)
+	if run.Spec.TargetCluster == "" {
+		return hubErr
+	}
+	spoke, err := spokeAccessForRun(ctx, s.K8sClient, run, s.Namespace)
+	if err != nil {
+		if apierrors.IsNotFound(err) && !run.DeletionTimestamp.IsZero() {
+			logf.FromContext(ctx).Error(err, "Standing spoke Secret missing during deletion; spoke grants may remain", "run", client.ObjectKeyFromObject(run), "runUID", run.UID, "targetCluster", run.Spec.TargetCluster)
+			return hubErr
+		}
+		return errors.Join(hubErr, err)
+	}
+	return errors.Join(hubErr, s.releaseSpokeRunAccess(ctx, run, spoke))
+}
 
-	// Resolve spoke access once for the entire teardown.
+func (s *SandboxAgentCaller) ReleaseSpokeRunAccess(ctx context.Context, run *agenticv1alpha1.AgenticRun) error {
 	spoke, spokeErr := spokeAccessForRun(ctx, s.K8sClient, run, s.Namespace)
 	if spokeErr != nil {
-		log.Error(spokeErr, "release: spoke unreachable, skipping spoke cleanup")
-		if !apierrors.IsNotFound(spokeErr) || run.DeletionTimestamp.IsZero() {
-			firstErr = spokeErr
+		return spokeErr
+	}
+	return s.releaseSpokeRunAccess(ctx, run, spoke)
+}
+
+func (s *SandboxAgentCaller) releaseSpokeRunAccess(ctx context.Context, run *agenticv1alpha1.AgenticRun, spoke *SpokeAccess) error {
+	if spoke == nil {
+		return nil
+	}
+	var errs []error
+	for _, step := range []string{"analysis", "execution", "verification", "escalation"} {
+		if err := cleanupStepRBAC(ctx, spoke, s.K8sClient, s.Namespace, run, step); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", step, err))
 		}
 	}
+	return errors.Join(errs...)
+}
 
+// ReleaseSandboxWorkloads handles hub resources only. Passing nil spoke access
+// skips remote grants but retains existing per-step RBAC cleanup for local runs.
+func (s *SandboxAgentCaller) ReleaseSandboxWorkloads(ctx context.Context, run *agenticv1alpha1.AgenticRun, zeroGrace bool) error {
+	log := logf.FromContext(ctx)
+	var firstErr error
 	executionReleased := false
 	for _, step := range []string{"analysis", "execution", "verification", "escalation"} {
 		claimName := sandboxClaimName(run, step)
@@ -235,7 +265,7 @@ func (s *SandboxAgentCaller) ReleaseSandboxes(ctx context.Context, run *agenticv
 		if step == "execution" {
 			executionReleased = true
 		}
-		if err := s.Sandbox.Release(ctx, run, step, spoke, zeroGrace); err != nil {
+		if err := s.Sandbox.Release(ctx, run, step, nil, zeroGrace); err != nil {
 			log.Error(err, "failed to release sandbox", LogKeyClaim, claimName, LogKeyStep, step)
 			if firstErr == nil {
 				firstErr = err
@@ -245,10 +275,10 @@ func (s *SandboxAgentCaller) ReleaseSandboxes(ctx context.Context, run *agenticv
 
 	// If execution RBAC was created (annotation present) but patchSandboxInfo
 	// failed (no claim name), Release("execution") was skipped above. Attempt
-	// RBAC cleanup even without a claim name; missing spoke access skips it.
-	if !executionReleased {
-		// spoke already resolved above.
-		if err := cleanupStepRBAC(ctx, spoke, s.K8sClient, s.Namespace, run, "execution"); err != nil && firstErr == nil {
+	// local RBAC cleanup even without a claim name. The remote pass covers
+	// every step separately.
+	if !executionReleased && run.Spec.TargetCluster == "" {
+		if err := cleanupStepRBAC(ctx, nil, s.K8sClient, s.Namespace, run, "execution"); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

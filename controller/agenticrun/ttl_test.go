@@ -2,12 +2,14 @@ package agenticrun
 
 import (
 	"context"
+	"reflect"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -101,6 +103,44 @@ func TestReconcile_LabeledTerminalRunSkipsCleanup(t *testing.T) {
 	}
 	if caller.releaseAllCount != 0 {
 		t.Errorf("terminal cleanup was repeated %d times", caller.releaseAllCount)
+	}
+}
+
+func TestReconcile_TerminalSpokeReaderCleanup(t *testing.T) {
+	for _, inventory := range []bool{false, true} {
+		run := terminalTestRun()
+		run.Spec.TargetCluster = "remote"
+		now := time.Now().UTC().Truncate(time.Second)
+		run.Status.TerminalTime = ptrTime(now)
+		run.Status.DeleteAfter = ptrTime(now.Add(24 * time.Hour))
+		run.Labels = map[string]string{terminalTTLLabel: "true"}
+		if inventory {
+			setTestInventory(t, run, spokeReaderInventory{"analysis": {spokeReaderBindingName(run.UID, "analysis", spokeTestRef("view"))}})
+			run.Annotations[terminalSpokeComplete] = now.Format(time.RFC3339Nano)
+		}
+		r := ttlTestReconciler(t, run, ttlTestCache(t, "1"))
+		r.Now = func() time.Time { return now.Add(10*time.Minute - time.Second) }
+		r.Agent = &SandboxAgentCaller{K8sClient: r.Client, Namespace: r.Namespace}
+		rec := record.NewFakeRecorder(5)
+		r.EventRecorder = rec
+		res, err := reconcileOnce(r, run.Name)
+		if err != nil || res.RequeueAfter != time.Second {
+			t.Fatalf("pending cleanup: %+v, %v", res, err)
+		}
+		now = now.Add(time.Second)
+		for range 3 {
+			res, err = reconcileOnce(r, run.Name)
+			if err != nil || res.RequeueAfter != 0 {
+				t.Fatalf("expired cleanup: %+v, %v", res, err)
+			}
+		}
+		if len(rec.Events) != 1 {
+			t.Fatalf("expiry emitted %d events", len(rec.Events))
+		}
+		got, err := getAgenticRun(r, run.Name)
+		if err != nil || !got.Status.DeleteAfter.Equal(run.Status.DeleteAfter) || !got.Status.TerminalTime.Equal(run.Status.TerminalTime) || !reflect.DeepEqual(got.Status.Conditions, run.Status.Conditions) || got.Annotations[spokeReaderAnnotation] != run.Annotations[spokeReaderAnnotation] {
+			t.Fatal("cleanup changed terminal record or pending inventory", err)
+		}
 	}
 }
 

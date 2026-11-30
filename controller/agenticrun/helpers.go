@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
+	"k8s.io/client-go/util/retry"
 	"net"
 	"reflect"
 	"strings"
@@ -94,21 +95,22 @@ const (
 	templogMaxCleanupAttempts        = 3
 	templogCleanupRequeueAfter       = 5 * time.Second
 
-	reasonInProgress          = "InProgress"
-	reasonComplete            = "Complete"
-	reasonFailed              = "Failed"
-	reasonSkipped             = "Skipped"
-	reasonPassed              = "Passed"
-	reasonWorkflowFailed      = "WorkflowResolutionFailed"
-	reasonUserDenied          = "UserDenied"
-	defaultSandboxSA          = "lightspeed-agent"
-	reasonRevising            = "Revising"
-	reasonRevisionComplete    = "RevisionComplete"
-	reasonSystemSuspended     = "SystemSuspended"
-	reasonTeardownComplete    = "TeardownComplete"
-	reasonTeardownFailed      = "TeardownFailed"
-	reasonEmergencyStopFailed = "EmergencyStopFailed"
-	reasonNoActionRequired    = agenticv1alpha1.ReasonNoActionRequired
+	reasonInProgress           = "InProgress"
+	reasonComplete             = "Complete"
+	reasonFailed               = "Failed"
+	reasonSpokeReaderCollision = "SpokeReaderBindingCollision"
+	reasonSkipped              = "Skipped"
+	reasonPassed               = "Passed"
+	reasonWorkflowFailed       = "WorkflowResolutionFailed"
+	reasonUserDenied           = "UserDenied"
+	defaultSandboxSA           = "lightspeed-agent"
+	reasonRevising             = "Revising"
+	reasonRevisionComplete     = "RevisionComplete"
+	reasonSystemSuspended      = "SystemSuspended"
+	reasonTeardownComplete     = "TeardownComplete"
+	reasonTeardownFailed       = "TeardownFailed"
+	reasonEmergencyStopFailed  = "EmergencyStopFailed"
+	reasonNoActionRequired     = agenticv1alpha1.ReasonNoActionRequired
 
 	LogKeyName      = "name"
 	LogKeyStep      = "step"
@@ -209,6 +211,11 @@ func readRunnableRun(ctx context.Context, reader client.Reader, key types.Namesp
 // The caller must have set the step condition to ConditionUnknown before
 // calling failStep so that conditionTime can extract the start time.
 func (r *AgenticRunReconciler) failStep(ctx context.Context, run *agenticv1alpha1.AgenticRun, conditionType string, err error) (ctrl.Result, error) {
+	var collision *spokeReaderCollision
+	reason := reasonFailed
+	if stderrors.As(err, &collision) {
+		reason = reasonSpokeReaderCollision
+	}
 	if r.APIReader == nil {
 		return ctrl.Result{}, stderrors.New("uncached API reader is required before failing a run step")
 	}
@@ -223,46 +230,57 @@ func (r *AgenticRunReconciler) failStep(ctx context.Context, run *agenticv1alpha
 
 	log := logf.FromContext(ctx)
 	log.Error(err, "step failed", LogKeyCondition, conditionType)
-	base := run.DeepCopy()
 	completedAt := metav1.Now()
 	startTime := conditionTime(run.Status.Conditions, conditionType)
 
-	var crName string
+	var crName, step string
 	var createErr error
 	switch conditionType {
 	case agenticv1alpha1.AgenticRunConditionAnalyzed:
 		crName, _, createErr = r.createAnalysisResult(ctx, run, nil, run.Status.Steps.Analysis.Sandbox, startTime, &completedAt, err.Error())
-		if createErr == nil {
-			run.Status.Steps.Analysis.Results = append(run.Status.Steps.Analysis.Results, agenticv1alpha1.StepResultRef{Name: crName, Outcome: agenticv1alpha1.ActionOutcomeFailed})
-		}
+		step = "analysis"
 	case agenticv1alpha1.AgenticRunConditionExecuted:
 		crName, _, createErr = r.createExecutionResult(ctx, run, nil, run.Status.Steps.Execution.Sandbox, startTime, &completedAt, err.Error())
-		if createErr == nil {
-			run.Status.Steps.Execution.Results = append(run.Status.Steps.Execution.Results, agenticv1alpha1.StepResultRef{Name: crName, Outcome: agenticv1alpha1.ActionOutcomeFailed})
-		}
+		step = "execution"
 	case agenticv1alpha1.AgenticRunConditionVerified:
 		crName, _, createErr = r.createVerificationResult(ctx, run, nil, run.Status.Steps.Verification.Sandbox, startTime, &completedAt, err.Error())
-		if createErr == nil {
-			run.Status.Steps.Verification.Results = append(run.Status.Steps.Verification.Results, agenticv1alpha1.StepResultRef{Name: crName, Outcome: agenticv1alpha1.ActionOutcomeFailed})
-		}
+		step = "verification"
 	case agenticv1alpha1.AgenticRunConditionEscalated:
 		crName, _, createErr = r.createEscalationResult(ctx, run, nil, run.Status.Steps.Escalation.Sandbox, startTime, &completedAt, err.Error())
-		if createErr == nil {
-			run.Status.Steps.Escalation.Results = append(run.Status.Steps.Escalation.Results, agenticv1alpha1.StepResultRef{Name: crName, Outcome: agenticv1alpha1.ActionOutcomeFailed})
-		}
+		step = "escalation"
 	}
 	if createErr != nil {
 		log.Error(createErr, "failed to create failure result CR")
 	}
 
-	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
-		Type:               conditionType,
-		Status:             metav1.ConditionFalse,
-		Reason:             reasonFailed,
-		Message:            err.Error(),
-		ObservedGeneration: run.Generation,
-	})
-	if statusErr := r.statusPatch(ctx, run, base); statusErr != nil {
+	patchFailure := func(run *agenticv1alpha1.AgenticRun) error {
+		base := run.DeepCopy()
+		if createErr == nil {
+			appendResultRef(run, step, crName, agenticv1alpha1.ActionOutcomeFailed)
+		}
+		meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+			Type:               conditionType,
+			Status:             metav1.ConditionFalse,
+			Reason:             reason,
+			Message:            err.Error(),
+			ObservedGeneration: run.Generation,
+		})
+		return r.statusPatch(ctx, run, base)
+	}
+	if collision != nil {
+		statusErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			current, e := readRunnableRun(ctx, r.APIReader, client.ObjectKeyFromObject(run), run.UID)
+			if e != nil {
+				return e
+			}
+			return patchFailure(current)
+		})
+		if isStopAcceptedError(statusErr) {
+			return ctrl.Result{Requeue: true}, nil
+		}
+		return ctrl.Result{}, statusErr
+	}
+	if statusErr := patchFailure(run); statusErr != nil {
 		log.Error(statusErr, "failed to patch status after step failure")
 	}
 	return ctrl.Result{}, nil
@@ -285,7 +303,7 @@ func hasSandboxClaims(run *agenticv1alpha1.AgenticRun) bool {
 
 func terminalReason(run *agenticv1alpha1.AgenticRun) string {
 	for _, c := range run.Status.Conditions {
-		if c.Status == metav1.ConditionFalse && c.Reason == reasonFailed {
+		if c.Status == metav1.ConditionFalse && (c.Reason == reasonFailed || c.Reason == reasonSpokeReaderCollision) {
 			return c.Message
 		}
 		if c.Status == metav1.ConditionTrue && (c.Reason == reasonUserDenied || c.Reason == reasonSystemSuspended || c.Reason == reasonNoActionRequired) {

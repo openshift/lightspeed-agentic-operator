@@ -4,14 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"net/http"
 	"time"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	typedrbacv1 "k8s.io/client-go/kubernetes/typed/rbac/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
@@ -57,10 +59,11 @@ const (
 // SpokeAccess holds everything needed to operate on a spoke cluster.
 // Nil when the AgenticRun targets the local (hub) cluster.
 type SpokeAccess struct {
-	Client    client.Client
-	Config    *rest.Config
-	Namespace string // always spokeManagedNamespace
-	ProxyURL  string // from standing kubeconfig; empty if not MCE
+	Client                  client.Client
+	CreateReaderBindingOnce func(context.Context, *rbacv1.ClusterRoleBinding) error
+	Config                  *rest.Config
+	Namespace               string // always spokeManagedNamespace
+	ProxyURL                string // from standing kubeconfig; empty if not MCE
 }
 
 // truncateLabelValue ensures a value fits in a Kubernetes label (max 63 chars).
@@ -97,10 +100,45 @@ func spokeLabels(runUID, runName, targetCluster, component string) map[string]st
 	return labels
 }
 
-// NewClientFromConfig creates a controller-runtime client from a rest.Config.
-// Exported as a variable so tests can inject a fake client.
-var NewClientFromConfig = func(cfg *rest.Config) (client.Client, error) {
-	return client.New(cfg, client.Options{})
+// newSpokeAccessFromConfig constructs both spoke client dependencies together.
+var newSpokeAccessFromConfig = func(cfg *rest.Config) (*SpokeAccess, error) {
+	c, err := client.New(cfg, client.Options{})
+	if err != nil {
+		return nil, err
+	}
+	httpClient, err := rest.HTTPClientFor(cfg)
+	if err != nil {
+		return nil, err
+	}
+	// HTTPClientFor may return http.DefaultClient. Keep the redirect policy
+	// private to the reader Create while preserving the configured transport.
+	readerClient := *httpClient
+	readerClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	rbac, err := typedrbacv1.NewForConfigAndClient(cfg, &readerClient)
+	if err != nil {
+		return nil, err
+	}
+	return &SpokeAccess{
+		Client: c,
+		CreateReaderBindingOnce: func(ctx context.Context, b *rbacv1.ClusterRoleBinding) error {
+			// A later rejection must never mask an earlier ambiguous POST. client-go
+			// normally replays even POST on Retry-After for 429 and 5xx responses.
+			var status int
+			result := rbac.RESTClient().Post().Resource("clusterrolebindings").MaxRetries(0).Body(b).Do(ctx).StatusCode(&status)
+			// A redirect body is not authoritative, even if it encodes an API rejection.
+			if status >= 300 && status < 400 {
+				return fmt.Errorf("unexpected HTTP %d redirect creating reader binding", status)
+			}
+			return result.Error()
+		},
+	}, nil
+}
+
+func (s *SpokeAccess) createReaderBinding(ctx context.Context, b *rbacv1.ClusterRoleBinding) error {
+	if s.CreateReaderBindingOnce == nil {
+		return fmt.Errorf("spoke reader binding creator is not configured")
+	}
+	return s.CreateReaderBindingOnce(ctx, b)
 }
 
 // spokeAccessForRun returns a SpokeAccess for the run's targetCluster.
@@ -161,17 +199,15 @@ func spokeAccessForRun(ctx context.Context, hubClient client.Client, run *agenti
 		}
 	}
 
-	spokeClient, err := NewClientFromConfig(cfg)
+	spoke, err := newSpokeAccessFromConfig(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%s for spoke %s: %w", ErrCreateSpokeClient, tc, err)
 	}
 
-	return &SpokeAccess{
-		Client:    spokeClient,
-		Config:    cfg,
-		Namespace: spokeManagedNamespace,
-		ProxyURL:  proxyURL,
-	}, nil
+	spoke.Config = cfg
+	spoke.Namespace = spokeManagedNamespace
+	spoke.ProxyURL = proxyURL
+	return spoke, nil
 }
 
 // NewClientsetFromConfig creates a kubernetes.Interface from a rest.Config.
@@ -257,6 +293,10 @@ func buildSandboxKubeconfig(spoke *SpokeAccess, token string) ([]byte, error) {
 //   - spoke == nil, local run → hubClient / hubNS, per-run CRB deletion
 //   - spoke == nil, spoke run → skip remote RBAC cleanup
 func cleanupStepRBAC(ctx context.Context, spoke *SpokeAccess, hubClient client.Client, hubNS string, run *agenticv1alpha1.AgenticRun, step string) error {
+	return cleanStepAccess(ctx, spoke, hubClient, hubNS, run, step, false)
+}
+
+func cleanStepAccess(ctx context.Context, spoke *SpokeAccess, hubClient client.Client, hubNS string, run *agenticv1alpha1.AgenticRun, step string, rollback bool) error {
 	if run.Spec.TargetCluster != "" && spoke == nil {
 		return nil
 	}
@@ -264,6 +304,9 @@ func cleanupStepRBAC(ctx context.Context, spoke *SpokeAccess, hubClient client.C
 	c, ns := hubClient, hubNS
 	isSpoke := spoke != nil
 	if isSpoke {
+		if run.Spec.TargetCluster == "" || run.UID == "" {
+			return fmt.Errorf("missing target cluster or run UID for spoke cleanup")
+		}
 		c, ns = spoke.Client, spoke.Namespace
 	}
 
@@ -273,7 +316,7 @@ func cleanupStepRBAC(ctx context.Context, spoke *SpokeAccess, hubClient client.C
 
 	// Reader CRB cleanup.
 	if isSpoke {
-		if err := removeReaderSubjectOnSpoke(ctx, c, runUID, step); err != nil && firstErr == nil {
+		if err := cleanupSpokeReaderBindings(ctx, hubClient, run, step, spoke, rollback); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	} else {
@@ -289,7 +332,7 @@ func cleanupStepRBAC(ctx context.Context, spoke *SpokeAccess, hubClient client.C
 	}
 
 	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: saName, Namespace: ns}}
-	if err := c.Delete(ctx, sa); err != nil && !apierrors.IsNotFound(err) && firstErr == nil {
+	if err := deleteStepObject(ctx, c, run, step+"-sa", sa); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr

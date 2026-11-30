@@ -264,6 +264,9 @@ const (
 	// (Reason=NotReported). It is advisory only: it never fails the run and does not
 	// participate in phase derivation.
 	AgenticRunConditionTokenUsageReported string = "TokenUsageReported"
+
+	// AgenticRunConditionSpokeExecutionRBACCleaned reports cleanup problems without affecting phase.
+	AgenticRunConditionSpokeExecutionRBACCleaned string = "SpokeExecutionRBACCleaned"
 )
 
 // Reasons for the TokenUsageReported condition.
@@ -413,7 +416,7 @@ type AgenticRunStatus struct {
 	// +patchMergeKey=type
 	// +optional
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=9
+	// +kubebuilder:validation:MaxItems=10
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type" protobuf:"bytes,1,rep,name=conditions"`
 
 	// steps contains the per-step observed state (analysis, execution,
