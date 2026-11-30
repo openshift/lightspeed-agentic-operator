@@ -163,6 +163,27 @@ subjects:
   name: ${ADAPTER_NAME}
   namespace: ${NAMESPACE}
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${ADAPTER_NAME}
+  namespace: ${NAMESPACE}
+  labels:
+    app: ${ADAPTER_NAME}
+    app.kubernetes.io/name: ${ADAPTER_NAME}
+    app.kubernetes.io/component: alerts-adapter
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: ${ADAPTER_NAME}-tls
+spec:
+  type: ClusterIP
+  selector:
+    app: ${ADAPTER_NAME}
+  ports:
+  - name: https
+    port: 8443
+    targetPort: https
+    protocol: TCP
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -193,7 +214,17 @@ spec:
       - name: adapter
         image: ${ALERTS_ADAPTER_IMAGE}
         imagePullPolicy: Always
+        ports:
+        - name: https
+          containerPort: 8443
+          protocol: TCP
         env:
+        - name: HTTPS_PORT
+          value: "8443"
+        - name: TLS_CERT_FILE
+          value: /etc/tls/private/tls.crt
+        - name: TLS_KEY_FILE
+          value: /etc/tls/private/tls.key
         - name: ALERTMANAGER_URL
           value: "${ALERTMANAGER_URL}"
         - name: POD_NAMESPACE
@@ -214,6 +245,9 @@ spec:
         - name: config
           mountPath: /etc/alerts-adapter
           readOnly: true
+        - name: tls-certs
+          mountPath: /etc/tls/private
+          readOnly: true
         - name: tmp
           mountPath: /tmp
       volumes:
@@ -222,6 +256,9 @@ spec:
           name: alerts-adapter-config
       - name: tmp
         emptyDir: {}
+      - name: tls-certs
+        secret:
+          secretName: ${ADAPTER_NAME}-tls
 EOF
 
 info "Alerts adapter resources applied"
