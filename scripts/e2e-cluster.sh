@@ -158,12 +158,13 @@ run_provider() {
     )
 
     local test_rc=0
-    local output_filter=(tee /dev/null)
+    # Provider credentials must never reach runner output or artifacts.
+    local output_filter=(env E2E_PROVIDER_KEY_PATH="$key_path" \
+        E2E_BEDROCK_ACCESS_KEY_ID="$bedrock_access_key" \
+        E2E_BEDROCK_SECRET_ACCESS_KEY="$bedrock_secret_key" \
+        python3 "$SCRIPT_DIR/e2e-redact.py")
     if [[ "${E2E_DISCONNECTED:-false}" == true ]]; then
         output_filter=(python3 "$SCRIPT_DIR/e2e-redact.py")
-    elif [[ "$provider" == anthropic ]]; then
-        # The Anthropic key must never reach runner output or artifacts.
-        output_filter=(env E2E_PROVIDER_KEY_PATH="$key_path" python3 "$SCRIPT_DIR/e2e-redact.py")
     fi
 
     # Product e2e (troubleshooting scenarios against real LLMs).
@@ -186,9 +187,12 @@ run_provider() {
     if [[ "${E2E_DISCONNECTED:-false}" != true ]]; then collect_artifacts "$provider"; fi
 
     # Harness and collector artifacts are written unredacted; scrub them in place.
-    if [[ "$provider" == anthropic && -n "${ARTIFACT_DIR:-}" && -d "$ARTIFACT_DIR/$provider" ]]; then
+    if [[ -n "${ARTIFACT_DIR:-}" && -d "$ARTIFACT_DIR/$provider" ]]; then
         find "$ARTIFACT_DIR/$provider" -type f -print0 \
-            | xargs -0 -r env E2E_PROVIDER_KEY_PATH="$key_path" python3 "$SCRIPT_DIR/e2e-redact.py" --in-place \
+            | xargs -0 -r env E2E_PROVIDER_KEY_PATH="$key_path" \
+                E2E_BEDROCK_ACCESS_KEY_ID="$bedrock_access_key" \
+                E2E_BEDROCK_SECRET_ACCESS_KEY="$bedrock_secret_key" \
+                python3 "$SCRIPT_DIR/e2e-redact.py" --in-place \
             || { log_error "Failed to redact $provider artifacts; removing them"; rm -rf "${ARTIFACT_DIR:?}/$provider"; test_rc=1; }
     fi
 
