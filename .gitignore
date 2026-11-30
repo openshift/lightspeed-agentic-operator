@@ -39,3 +39,4 @@ openai-key.txt
 /check-isa-level
 cmd/check-isa-level/check-isa-level
 bin/
+scripts/__pycache__/
