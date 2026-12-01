@@ -20,9 +20,9 @@ type Record struct {
 }
 
 type LastRun struct {
-	Date   string `yaml:"date"`
-	Route  string `yaml:"route"`
-	Result string `yaml:"result"`
+	Date   string `yaml:"date" json:"date"`
+	Route  string `yaml:"route" json:"route"`
+	Result string `yaml:"result" json:"result"`
 }
 
 func splitSlot(slot string) (route, key string, err error) {

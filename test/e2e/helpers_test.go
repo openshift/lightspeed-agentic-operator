@@ -697,13 +697,16 @@ func createRealProviderFixtures(t *testing.T, c client.Client) *e2eFixtures {
 		t.Fatalf("E2E_PROVIDER and E2E_MODEL must both be set")
 	}
 
-	var creds []byte
-	if provider != "bedrock-claude" && provider != "bedrock-openai" {
+	creds := providerCredentials{
+		BedrockAccessKey: os.Getenv("E2E_BEDROCK_ACCESS_KEY_ID"),
+		BedrockSecretKey: os.Getenv("E2E_BEDROCK_SECRET_ACCESS_KEY"),
+	}
+	if !isBedrockRoute(provider) {
 		if keyPath == "" {
 			t.Fatalf("E2E_PROVIDER=%s requires E2E_PROVIDER_KEY_PATH", provider)
 		}
 		var err error
-		creds, err = os.ReadFile(keyPath)
+		creds.Key, err = os.ReadFile(keyPath)
 		if err != nil {
 			t.Fatalf("read credentials %s: %v", keyPath, err)
 		}
@@ -712,74 +715,9 @@ func createRealProviderFixtures(t *testing.T, c client.Client) *e2eFixtures {
 	secretName := fmt.Sprintf("e2e-%s-secret", provider)
 	llmName := fmt.Sprintf("e2e-%s-llm", provider)
 
-	var llmSpec agenticv1alpha1.LLMProviderSpec
-	var secretData map[string][]byte
-
-	switch provider {
-	case "claude", "gemini":
-		projectID := os.Getenv("VERTEX_PROJECT_ID")
-		region := os.Getenv("VERTEX_REGION")
-		if projectID == "" {
-			t.Fatalf("VERTEX_PROJECT_ID must be set for %s provider", provider)
-		}
-		if region == "" {
-			region = "us-central1"
-		}
-		var modelProvider agenticv1alpha1.GoogleCloudVertexModelProvider
-		switch {
-		case strings.HasPrefix(model, "claude"):
-			modelProvider = agenticv1alpha1.GoogleCloudVertexModelProviderAnthropic
-		case strings.HasPrefix(model, "gemini"):
-			modelProvider = agenticv1alpha1.GoogleCloudVertexModelProviderGoogle
-		default:
-			t.Fatalf("cannot infer modelProvider from model %q", model)
-		}
-		secretData = map[string][]byte{"GOOGLE_APPLICATION_CREDENTIALS": creds}
-		llmSpec = agenticv1alpha1.LLMProviderSpec{
-			Type: agenticv1alpha1.LLMProviderGoogleCloudVertex,
-			GoogleCloudVertex: agenticv1alpha1.GoogleCloudVertexConfig{
-				CredentialsSecret: agenticv1alpha1.SecretReference{Name: secretName},
-				ProjectID:         projectID,
-				Region:            region,
-				ModelProvider:     modelProvider,
-			},
-		}
-	case "openai":
-		secretData = map[string][]byte{"OPENAI_API_KEY": []byte(strings.TrimSpace(string(creds)))}
-		llmSpec = agenticv1alpha1.LLMProviderSpec{
-			Type: agenticv1alpha1.LLMProviderOpenAI,
-			OpenAI: agenticv1alpha1.OpenAIConfig{
-				URL:               os.Getenv("E2E_OPENAI_URL"),
-				CredentialsSecret: agenticv1alpha1.SecretReference{Name: secretName},
-			},
-		}
-	case "azure-openai":
-		secretData = map[string][]byte{"AZURE_OPENAI_API_KEY": []byte(strings.TrimSpace(string(creds)))}
-		llmSpec = agenticv1alpha1.LLMProviderSpec{
-			Type: agenticv1alpha1.LLMProviderAzureOpenAI,
-			AzureOpenAI: agenticv1alpha1.AzureOpenAIConfig{
-				CredentialsSecret: agenticv1alpha1.SecretReference{Name: secretName},
-				Endpoint:          os.Getenv("AZURE_OPENAI_ENDPOINT"),
-			},
-		}
-	case "anthropic":
-		llmSpec, secretData = anthropicProviderFixture(secretName, creds)
-	case "bedrock-claude", "bedrock-openai":
-		accessKey, secretKey := os.Getenv("E2E_BEDROCK_ACCESS_KEY_ID"), os.Getenv("E2E_BEDROCK_SECRET_ACCESS_KEY")
-		if accessKey == "" || secretKey == "" {
-			t.Fatalf("%s requires Bedrock AWS credentials", provider)
-		}
-		secretData = map[string][]byte{"AWS_ACCESS_KEY_ID": []byte(accessKey), "AWS_SECRET_ACCESS_KEY": []byte(secretKey)}
-		llmSpec = agenticv1alpha1.LLMProviderSpec{
-			Type: agenticv1alpha1.LLMProviderAWSBedrock,
-			AWSBedrock: agenticv1alpha1.AWSBedrockConfig{
-				CredentialsSecret: agenticv1alpha1.SecretReference{Name: secretName},
-				Region:            os.Getenv("BEDROCK_REGION"),
-				URL:               os.Getenv("BEDROCK_URL"),
-			},
-		}
-	default:
-		t.Fatalf("unsupported E2E_PROVIDER: %s", provider)
+	llmSpec, secretData, err := buildProviderSpec(provider, model, secretName, creds, providerSettingsFromEnv())
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	llm := &agenticv1alpha1.LLMProvider{
@@ -830,6 +768,111 @@ func createRealProviderFixtures(t *testing.T, c client.Client) *e2eFixtures {
 
 	t.Logf("Real provider fixtures created: provider=%s model=%s llm=%s", provider, model, llmName)
 	return &e2eFixtures{LLM: llm, Agent: agent, Policy: policy, Secret: secret}
+}
+
+// providerCredentials holds the secret inputs for one real-provider route.
+// Key is the provider key file content; Bedrock routes use the AWS pair.
+type providerCredentials struct {
+	Key              []byte
+	BedrockAccessKey string
+	BedrockSecretKey string
+}
+
+// providerSettings holds the non-secret endpoint settings shared by routes.
+type providerSettings struct {
+	VertexProjectID string
+	VertexRegion    string
+	AzureEndpoint   string
+	OpenAIURL       string
+	BedrockRegion   string
+	BedrockURL      string
+}
+
+func providerSettingsFromEnv() providerSettings {
+	return providerSettings{
+		VertexProjectID: os.Getenv("VERTEX_PROJECT_ID"),
+		VertexRegion:    os.Getenv("VERTEX_REGION"),
+		AzureEndpoint:   os.Getenv("AZURE_OPENAI_ENDPOINT"),
+		OpenAIURL:       os.Getenv("E2E_OPENAI_URL"),
+		BedrockRegion:   os.Getenv("BEDROCK_REGION"),
+		BedrockURL:      os.Getenv("BEDROCK_URL"),
+	}
+}
+
+func isBedrockRoute(route string) bool {
+	return route == "bedrock-claude" || route == "bedrock-openai"
+}
+
+// buildProviderSpec returns the LLMProvider spec and Secret data for a route
+// and model. Route names match the keys in test/models/model-versions.yaml.
+func buildProviderSpec(route, model, secretName string, creds providerCredentials, s providerSettings) (agenticv1alpha1.LLMProviderSpec, map[string][]byte, error) {
+	secretRef := agenticv1alpha1.SecretReference{Name: secretName}
+	trimmedKey := []byte(strings.TrimSpace(string(creds.Key)))
+	switch route {
+	case "claude", "gemini":
+		if s.VertexProjectID == "" {
+			return agenticv1alpha1.LLMProviderSpec{}, nil, fmt.Errorf("VERTEX_PROJECT_ID must be set for %s provider", route)
+		}
+		region := s.VertexRegion
+		if region == "" {
+			region = "us-central1"
+		}
+		var modelProvider agenticv1alpha1.GoogleCloudVertexModelProvider
+		switch {
+		case strings.HasPrefix(model, "claude"):
+			modelProvider = agenticv1alpha1.GoogleCloudVertexModelProviderAnthropic
+		case strings.HasPrefix(model, "gemini"):
+			modelProvider = agenticv1alpha1.GoogleCloudVertexModelProviderGoogle
+		default:
+			return agenticv1alpha1.LLMProviderSpec{}, nil, fmt.Errorf("cannot infer modelProvider from model %q", model)
+		}
+		return agenticv1alpha1.LLMProviderSpec{
+			Type: agenticv1alpha1.LLMProviderGoogleCloudVertex,
+			GoogleCloudVertex: agenticv1alpha1.GoogleCloudVertexConfig{
+				CredentialsSecret: secretRef,
+				ProjectID:         s.VertexProjectID,
+				Region:            region,
+				ModelProvider:     modelProvider,
+			},
+		}, map[string][]byte{"GOOGLE_APPLICATION_CREDENTIALS": creds.Key}, nil
+	case "openai":
+		return agenticv1alpha1.LLMProviderSpec{
+			Type: agenticv1alpha1.LLMProviderOpenAI,
+			OpenAI: agenticv1alpha1.OpenAIConfig{
+				URL:               s.OpenAIURL,
+				CredentialsSecret: secretRef,
+			},
+		}, map[string][]byte{"OPENAI_API_KEY": trimmedKey}, nil
+	case "azure-openai":
+		return agenticv1alpha1.LLMProviderSpec{
+			Type: agenticv1alpha1.LLMProviderAzureOpenAI,
+			AzureOpenAI: agenticv1alpha1.AzureOpenAIConfig{
+				CredentialsSecret: secretRef,
+				Endpoint:          s.AzureEndpoint,
+			},
+		}, map[string][]byte{"AZURE_OPENAI_API_KEY": trimmedKey}, nil
+	case "anthropic":
+		spec, data := anthropicProviderFixture(secretName, creds.Key)
+		return spec, data, nil
+	case "bedrock-claude", "bedrock-openai":
+		if creds.BedrockAccessKey == "" || creds.BedrockSecretKey == "" {
+			return agenticv1alpha1.LLMProviderSpec{}, nil, fmt.Errorf("%s requires Bedrock AWS credentials", route)
+		}
+		spec := agenticv1alpha1.LLMProviderSpec{
+			Type: agenticv1alpha1.LLMProviderAWSBedrock,
+			AWSBedrock: agenticv1alpha1.AWSBedrockConfig{
+				CredentialsSecret: secretRef,
+				Region:            s.BedrockRegion,
+				URL:               s.BedrockURL,
+			},
+		}
+		return spec, map[string][]byte{
+			"AWS_ACCESS_KEY_ID":     []byte(creds.BedrockAccessKey),
+			"AWS_SECRET_ACCESS_KEY": []byte(creds.BedrockSecretKey),
+		}, nil
+	default:
+		return agenticv1alpha1.LLMProviderSpec{}, nil, fmt.Errorf("unsupported E2E_PROVIDER: %s", route)
+	}
 }
 
 // anthropicProviderFixture builds the direct Anthropic API LLMProvider spec and
@@ -938,16 +981,12 @@ func watchAndCaptureSandboxLogs(t *testing.T) context.CancelFunc {
 
 // archiveRunTemplogs exports all persisted collector records for one run. It is
 // best-effort and deliberately runs before the AgenticRun cleanup finalizer.
-func archiveRunTemplogs(t *testing.T, run *agenticv1alpha1.AgenticRun) {
+// dir is the output directory; an empty dir disables archiving.
+func archiveRunTemplogs(t *testing.T, run *agenticv1alpha1.AgenticRun, dir string) {
 	t.Helper()
-	baseDir, provider := os.Getenv("ARTIFACT_DIR"), os.Getenv("E2E_PROVIDER")
-	if baseDir == "" || run == nil || run.UID == "" {
+	if dir == "" || run == nil || run.UID == "" {
 		return
 	}
-	if provider == "" {
-		provider = "unknown"
-	}
-	dir := filepath.Join(baseDir, provider, "runs", run.Name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Logf("archive templogs: create directory: %v", err)
 		return
@@ -1114,6 +1153,19 @@ func archiveRunTemplogs(t *testing.T, run *agenticv1alpha1.AgenticRun) {
 	if err := os.WriteFile(filepath.Join(dir, "otel-sandbox.json"), data, 0o644); err != nil {
 		t.Logf("archive templogs: write records: %v", err)
 	}
+}
+
+// providerRunArtifactDir is the product-e2e archive directory for a run, or
+// empty when ARTIFACT_DIR is unset.
+func providerRunArtifactDir(runName string) string {
+	baseDir, provider := os.Getenv("ARTIFACT_DIR"), os.Getenv("E2E_PROVIDER")
+	if baseDir == "" {
+		return ""
+	}
+	if provider == "" {
+		provider = "unknown"
+	}
+	return filepath.Join(baseDir, provider, "runs", runName)
 }
 
 func e2eRESTConfig() (*rest.Config, error) {

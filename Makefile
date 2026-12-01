@@ -113,6 +113,10 @@ test-metrics-e2e-build: $(LOCALBIN) ## Compile metrics E2E tests without contact
 product-e2e: ## Run product e2e: deploy operator, run all providers against live LLMs, collect artifacts.
 	bash scripts/e2e-cluster.sh $(PROVIDERS)
 
+.PHONY: product-e2e-smoke
+product-e2e-smoke: ## Model compatibility smoke: one analysis-only run per (route, model) in test/models/model-versions.yaml.
+	bash scripts/e2e-smoke.sh
+
 MODEL_HISTORY_BASE ?= origin/main
 .PHONY: check-model-history
 check-model-history: ## Warn about unrecorded model removals and expired swap records.
@@ -124,8 +128,9 @@ product-e2e-disconnected: ## Provision Gemma via a pinned service checkout, then
 
 .PHONY: test-product-e2e-unit
 test-product-e2e-unit: ## Run cluster-free product harness and provisioning-entrypoint tests.
-	go test -tags=product_e2e ./test/e2e/... -run '^Test(OpenAIFixtureCustomURL|AnthropicFixture|DisconnectedWatch|ScenarioDiscovery)' -count=1
-	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_e2e_disconnected.py scripts/test_e2e_cluster.py
+	go test -tags=product_e2e ./test/e2e/... -run '^Test(OpenAIFixtureCustomURL|AnthropicFixture|DisconnectedWatch|ScenarioDiscovery|SmokeScenarioDiscovery|SmokeCredentials|SmokeTimeout|SmokeArtifactDir|SmokeRunIsAnalysisOnly|SmokeRouteFilter|SmokeEntryReportsDuration|SmokeEntryUnreadableRun|RunScenarioScript|SmokeEntryStartsWithFreshArtifacts|AnalysisDone|SmokeEntryNoActionRequiredPasses|SmokeEntryLateAnalysisResultIsTimeout|UniqueArtifactDirs|SmokeEntryCreateIsBounded|BuildProviderSpec)' -count=1
+	go test ./test/models/... -count=1
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_e2e_disconnected.py scripts/test_e2e_cluster.py scripts/test_e2e_smoke.py
 
 .PHONY: api-lint
 api-lint: golangci-lint ## Kube API linter on api/ (installs golangci-lint to bin/; see README.md).
