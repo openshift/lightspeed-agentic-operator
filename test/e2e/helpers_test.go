@@ -23,6 +23,7 @@ import (
 	"gopkg.in/yaml.v3"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -110,23 +111,26 @@ func ptrInt32(v int32) *int32 { return &v }
 // to not stall the suite if a finalizer is genuinely stuck.
 const cleanupTimeout = 2 * time.Minute
 
-// cleanupRequestTimeout bounds every API request cleanup makes (the initial
-// Get, the Delete, and the finalizer force-strip Update). Without a
-// deadline, a stalled request blocks the sequential smoke matrix until the
-// suite timeout kills the process, skipping later entries and the summary.
-// It adds slack on top of cleanupTimeout so the force-strip Update still
-// runs after a full polling window.
-const cleanupRequestTimeout = cleanupTimeout + 30*time.Second
+// cleanupRequestTimeout bounds each individual API request cleanup makes
+// (the initial Get, the Delete, the post-wait Get, and the finalizer
+// force-strip Update). Without a deadline, a stalled request blocks the
+// sequential smoke matrix until the suite timeout kills the process,
+// skipping later entries and the summary.
+const cleanupRequestTimeout = 30 * time.Second
 
 // cleanup deletes objects, letting the operator's finalizers run naturally.
 // It polls until the object is fully gone (using cleanupTimeout), so the
 // next test never races against a lingering finalizer. Only force-strips
-// finalizers as a last resort when the operator appears stuck.
+// finalizers as a last resort when the operator appears stuck. Each phase
+// (initial requests, polling, force-strip) gets its own bounded context so
+// a slow phase cannot eat another's budget, and only a NotFound from the
+// API counts as "deleted" — a deadline error is never mistaken for one.
 func cleanup(t *testing.T, c client.Client, objs ...client.Object) {
 	t.Helper()
+	requestCtx := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), cleanupRequestTimeout)
+	}
 	for _, obj := range objs {
-		ctx, cancel := context.WithTimeout(context.Background(), cleanupRequestTimeout)
-		defer cancel()
 		kind := obj.GetObjectKind().GroupVersionKind().Kind
 		if kind == "" {
 			kind = fmt.Sprintf("%T", obj)
@@ -134,14 +138,23 @@ func cleanup(t *testing.T, c client.Client, objs ...client.Object) {
 		name := obj.GetName()
 		key := types.NamespacedName{Name: name, Namespace: obj.GetNamespace()}
 
-		if err := c.Get(ctx, key, obj); err != nil {
-			t.Logf("cleanup: %s/%s not found (already clean)", kind, name)
+		ctx, cancel := requestCtx()
+		err := c.Get(ctx, key, obj)
+		cancel()
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				t.Logf("cleanup: %s/%s not found (already clean)", kind, name)
+			} else {
+				t.Logf("cleanup: %s/%s get: %v", kind, name, err)
+			}
 			continue
 		}
 
+		ctx, cancel = requestCtx()
 		_ = c.Delete(ctx, obj)
+		cancel()
 
-		err := wait.PollUntilContextTimeout(ctx, 1*time.Second, cleanupTimeout, true, func(ctx context.Context) (bool, error) {
+		pollErr := wait.PollUntilContextTimeout(context.Background(), 1*time.Second, cleanupTimeout, true, func(ctx context.Context) (bool, error) {
 			if err := c.Get(ctx, key, obj); err != nil {
 				return true, nil
 			}
@@ -150,19 +163,31 @@ func cleanup(t *testing.T, c client.Client, objs ...client.Object) {
 			}
 			return false, nil
 		})
-		if err == nil {
+		if pollErr == nil {
 			t.Logf("cleanup: %s/%s deleted", kind, name)
 			continue
 		}
 
-		if err := c.Get(ctx, key, obj); err != nil {
+		// The wait did not confirm deletion. Only a NotFound from the API
+		// means deleted; a deadline or transient error must not be treated
+		// as success, or the force-strip below would be skipped silently.
+		ctx, cancel = requestCtx()
+		err = c.Get(ctx, key, obj)
+		cancel()
+		if apierrors.IsNotFound(err) {
 			t.Logf("cleanup: %s/%s deleted", kind, name)
+			continue
+		}
+		if err != nil {
+			t.Logf("cleanup: %s/%s still present but unreadable (%v); skipping force-strip", kind, name, err)
 			continue
 		}
 		if len(obj.GetFinalizers()) > 0 {
 			t.Logf("cleanup: %s/%s force-stripping finalizers %v (operator did not process within %s)", kind, name, obj.GetFinalizers(), cleanupTimeout)
 			obj.SetFinalizers(nil)
+			ctx, cancel = requestCtx()
 			_ = c.Update(ctx, obj)
+			cancel()
 		}
 	}
 }

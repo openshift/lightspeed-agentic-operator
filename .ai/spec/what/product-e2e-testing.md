@@ -268,7 +268,8 @@ belong to evals (epic OLS-3758).
     entries that would share one directory fail the run before setup. If an
     entry directory cannot be emptied, the entry does not fail: it writes to
     a run-stamped sibling directory instead, so stale files still cannot
-    become evidence for the entry.
+    become evidence for the entry. If that directory cannot be created
+    either, the entry runs without file artifacts.
     Publication replaces the runner-owned `smoke` tree and summary files
     from any earlier run in `$ARTIFACT_DIR`; unrelated artifacts are kept.
 17. The job runs on Konflux as an optional (non-gating)

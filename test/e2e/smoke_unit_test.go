@@ -339,24 +339,39 @@ func TestSmokeEntryStartsWithFreshArtifacts(t *testing.T) {
 }
 
 func TestArtifactDirFallsBackWhenResetFails(t *testing.T) {
-	dir := filepath.Join("smoke", "openai", "gpt-x")
-	now := time.Date(2026, 12, 2, 17, 45, 12, 0, time.UTC)
-
 	// A successful reset keeps the entry directory.
-	if got := artifactDirForRun(dir, now, nil); got != dir {
-		t.Fatalf("successful reset changed the directory: %s", got)
+	if got, err := artifactDirForRun("smoke/openai/gpt-x", nil); err != nil || got != "smoke/openai/gpt-x" {
+		t.Fatalf("successful reset changed the directory: %s, %v", got, err)
 	}
 
 	// A failed reset must not fail the entry and must not reuse the
 	// directory: stale files (for example otel-sandbox.json) could otherwise
-	// become evidence for this entry. A run-stamped sibling is used instead.
-	got := artifactDirForRun(dir, now, errors.New("permission denied"))
-	want := filepath.Join("smoke", "openai", "gpt-x-run-20261202T174512")
-	if got != want {
-		t.Fatalf("fallback directory: got %s, want %s", got, want)
+	// become evidence for this entry. The fallback is created exclusively,
+	// so it is empty even when a same-named directory exists.
+	busy := t.TempDir() // parent containing an old fallback with stale evidence
+	staleDir := filepath.Join(busy, "gpt-x-run-old")
+	if err := os.MkdirAll(staleDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if filepath.Dir(got) != filepath.Dir(dir) {
-		t.Fatalf("fallback is not a sibling of the entry directory: %s", got)
+	if err := os.WriteFile(filepath.Join(staleDir, "otel-sandbox.json"), []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := artifactDirForRun(filepath.Join(busy, "gpt-x"), errors.New("permission denied"))
+	if err != nil {
+		t.Fatalf("fallback creation: %v", err)
+	}
+	if filepath.Dir(got) != busy || !strings.HasPrefix(filepath.Base(got), "gpt-x-run-") {
+		t.Fatalf("fallback is not a run-stamped sibling: %s", got)
+	}
+	entries, err := os.ReadDir(got)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("fallback directory is not empty: %v, %d entries", err, len(entries))
+	}
+
+	// If even the fallback cannot be created, "" disables file artifacts
+	// instead of risking stale evidence; the entry still runs.
+	if got, err := artifactDirForRun(filepath.Join(busy, "nope", "gpt-x"), errors.New("permission denied")); err == nil || got != "" {
+		t.Fatalf("double failure should disable file artifacts: %s, %v", got, err)
 	}
 }
 

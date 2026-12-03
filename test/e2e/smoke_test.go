@@ -355,15 +355,16 @@ type smokeEntry struct {
 // artifactDirForRun returns the directory an entry writes to. Normally the
 // entry's own directory, emptied first so a previous run's files (for example
 // otel-sandbox.json) never become evidence for this entry. If the reset
-// fails, a fresh run-stamped sibling is used instead of failing the entry:
-// a new empty directory has the same guarantee, and diagnostics are worth
-// more than a clean directory hierarchy.
-func artifactDirForRun(dir string, now time.Time, resetErr error) string {
+// fails, an exclusively created run-stamped sibling is used instead of
+// failing the entry: a new empty directory has the same guarantee, and
+// diagnostics are worth more than a clean directory hierarchy. If the
+// fallback cannot be created either, "" is returned and the entry runs
+// without file artifacts rather than risk stale evidence.
+func artifactDirForRun(dir string, resetErr error) (string, error) {
 	if resetErr == nil {
-		return dir
+		return dir, nil
 	}
-	return filepath.Join(filepath.Dir(dir),
-		fmt.Sprintf("%s-run-%s", filepath.Base(dir), now.UTC().Format("20060102T150405")))
+	return os.MkdirTemp(filepath.Dir(dir), filepath.Base(dir)+"-run-*")
 }
 
 // run creates the entry's Secret, LLMProvider, Agent and AgenticRun, waits
@@ -375,8 +376,14 @@ func (e smokeEntry) run(t *testing.T) (result models.Run) {
 	if e.artifactDir != "" {
 		orig := e.artifactDir
 		resetErr := os.RemoveAll(e.artifactDir)
-		e.artifactDir = artifactDirForRun(e.artifactDir, start, resetErr)
-		if resetErr != nil {
+		fallback, fallbackErr := artifactDirForRun(e.artifactDir, resetErr)
+		switch {
+		case resetErr == nil:
+		case fallbackErr != nil:
+			e.artifactDir = ""
+			t.Logf("reset %s: %v; fallback directory: %v; running without file artifacts", orig, resetErr, fallbackErr)
+		default:
+			e.artifactDir = fallback
 			t.Logf("reset %s: %v; writing artifacts to %s instead", orig, resetErr, e.artifactDir)
 		}
 	}
