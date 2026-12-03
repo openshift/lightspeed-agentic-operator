@@ -265,7 +265,10 @@ belong to evals (epic OLS-3758).
     redaction starts fails the redaction, both for the live output filter
     and for the artifact scrub. If redaction fails, no artifacts are
     published. Each entry starts from an empty directory, and two catalog
-    entries that would share one directory fail the run before setup.
+    entries that would share one directory fail the run before setup. If an
+    entry directory cannot be emptied, the entry does not fail: it writes to
+    a run-stamped sibling directory instead, so stale files still cannot
+    become evidence for the entry.
     Publication replaces the runner-owned `smoke` tree and summary files
     from any earlier run in `$ARTIFACT_DIR`; unrelated artifacts are kept.
 17. The job runs on Konflux as an optional (non-gating)
