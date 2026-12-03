@@ -352,17 +352,32 @@ type smokeEntry struct {
 	artifactDir string
 }
 
+// artifactDirForRun returns the directory an entry writes to. Normally the
+// entry's own directory, emptied first so a previous run's files (for example
+// otel-sandbox.json) never become evidence for this entry. If the reset
+// fails, a fresh run-stamped sibling is used instead of failing the entry:
+// a new empty directory has the same guarantee, and diagnostics are worth
+// more than a clean directory hierarchy.
+func artifactDirForRun(dir string, now time.Time, resetErr error) string {
+	if resetErr == nil {
+		return dir
+	}
+	return filepath.Join(filepath.Dir(dir),
+		fmt.Sprintf("%s-run-%s", filepath.Base(dir), now.UTC().Format("20060102T150405")))
+}
+
 // run creates the entry's Secret, LLMProvider, Agent and AgenticRun, waits
 // for the analysis, collects diagnostics and deletes everything it created
 // before returning.
 // result is a named return so the deferred duration reaches the caller.
 func (e smokeEntry) run(t *testing.T) (result models.Run) {
 	start := time.Now()
-	// Start from an empty directory so a previous run's files (for example
-	// otel-sandbox.json) never become evidence for this entry.
 	if e.artifactDir != "" {
-		if err := os.RemoveAll(e.artifactDir); err != nil {
-			t.Logf("reset %s: %v", e.artifactDir, err)
+		orig := e.artifactDir
+		resetErr := os.RemoveAll(e.artifactDir)
+		e.artifactDir = artifactDirForRun(e.artifactDir, start, resetErr)
+		if resetErr != nil {
+			t.Logf("reset %s: %v; writing artifacts to %s instead", orig, resetErr, e.artifactDir)
 		}
 	}
 	result = models.Run{

@@ -110,15 +110,23 @@ func ptrInt32(v int32) *int32 { return &v }
 // to not stall the suite if a finalizer is genuinely stuck.
 const cleanupTimeout = 2 * time.Minute
 
+// cleanupRequestTimeout bounds every API request cleanup makes (the initial
+// Get, the Delete, and the finalizer force-strip Update). Without a
+// deadline, a stalled request blocks the sequential smoke matrix until the
+// suite timeout kills the process, skipping later entries and the summary.
+// It adds slack on top of cleanupTimeout so the force-strip Update still
+// runs after a full polling window.
+const cleanupRequestTimeout = cleanupTimeout + 30*time.Second
+
 // cleanup deletes objects, letting the operator's finalizers run naturally.
 // It polls until the object is fully gone (using cleanupTimeout), so the
 // next test never races against a lingering finalizer. Only force-strips
 // finalizers as a last resort when the operator appears stuck.
 func cleanup(t *testing.T, c client.Client, objs ...client.Object) {
 	t.Helper()
-	ctx := context.Background()
-
 	for _, obj := range objs {
+		ctx, cancel := context.WithTimeout(context.Background(), cleanupRequestTimeout)
+		defer cancel()
 		kind := obj.GetObjectKind().GroupVersionKind().Kind
 		if kind == "" {
 			kind = fmt.Sprintf("%T", obj)

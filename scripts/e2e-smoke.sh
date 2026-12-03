@@ -188,9 +188,17 @@ EOF
 operator_commit() {
     if [[ -n "${E2E_OPERATOR_COMMIT:-}" ]]; then
         echo "$E2E_OPERATOR_COMMIT"
-    elif [[ -n "${SNAPSHOT:-}" && -n "${KONFLUX_COMPONENT_NAME:-}" ]]; then
-        jq -r --arg c "$KONFLUX_COMPONENT_NAME" \
-            '.components[] | select(.name == $c) | .source.git.revision // empty' <<< "$SNAPSHOT"
+        return
+    fi
+    # A matching snapshot component with no revision must not stop the
+    # resolution: fall through to the image tag and git HEAD.
+    local rev=""
+    if [[ -n "${SNAPSHOT:-}" && -n "${KONFLUX_COMPONENT_NAME:-}" ]]; then
+        rev="$(jq -r --arg c "$KONFLUX_COMPONENT_NAME" \
+            '.components[] | select(.name == $c) | .source.git.revision // empty' <<< "$SNAPSHOT")"
+    fi
+    if [[ -n "$rev" ]]; then
+        echo "$rev"
     elif [[ "${IMG:-}" =~ :([0-9a-f]{40})$ ]]; then
         # Konflux tags operator builds with their source commit.
         echo "${BASH_REMATCH[1]}"

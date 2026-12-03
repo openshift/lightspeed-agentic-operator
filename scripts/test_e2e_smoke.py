@@ -177,6 +177,26 @@ class SmokeRunnerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.go_env()["E2E_OPERATOR_COMMIT"], "snap123")
 
+    def test_operator_commit_falls_back_when_snapshot_revision_is_empty(self):
+        # A matching component with no revision must not stop resolution:
+        # the image tag and git HEAD fallbacks still run.
+        sha = "5b5b7dea4400da18a48e55afd9a3b877831e0861"
+        for snapshot in (
+            json.dumps({"components": [{"name": "op"}]}),
+            json.dumps({"components": [{"name": "op", "source": {"git": {"revision": ""}}}]}),
+        ):
+            result = self.run_smoke(SNAPSHOT=snapshot, KONFLUX_COMPONENT_NAME="op",
+                                    IMG=f"quay.io/example/lightspeed-agentic-operator:{sha}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.go_env()["E2E_OPERATOR_COMMIT"], sha, snapshot)
+
+    def test_operator_commit_falls_back_to_git_head_when_snapshot_revision_is_empty(self):
+        snapshot = json.dumps({"components": [{"name": "op"}]})
+        result = self.run_smoke(SNAPSHOT=snapshot, KONFLUX_COMPONENT_NAME="op",
+                                IMG="quay.io/example/lightspeed-agentic-operator:latest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.go_env()["E2E_OPERATOR_COMMIT"], "localcommit")
+
     def test_operator_commit_from_image_tag(self):
         sha = "5b5b7dea4400da18a48e55afd9a3b877831e0861"
         result = self.run_smoke(IMG=f"quay.io/example/lightspeed-agentic-operator:{sha}")

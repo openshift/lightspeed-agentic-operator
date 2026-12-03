@@ -338,6 +338,28 @@ func TestSmokeEntryStartsWithFreshArtifacts(t *testing.T) {
 	}
 }
 
+func TestArtifactDirFallsBackWhenResetFails(t *testing.T) {
+	dir := filepath.Join("smoke", "openai", "gpt-x")
+	now := time.Date(2026, 12, 2, 17, 45, 12, 0, time.UTC)
+
+	// A successful reset keeps the entry directory.
+	if got := artifactDirForRun(dir, now, nil); got != dir {
+		t.Fatalf("successful reset changed the directory: %s", got)
+	}
+
+	// A failed reset must not fail the entry and must not reuse the
+	// directory: stale files (for example otel-sandbox.json) could otherwise
+	// become evidence for this entry. A run-stamped sibling is used instead.
+	got := artifactDirForRun(dir, now, errors.New("permission denied"))
+	want := filepath.Join("smoke", "openai", "gpt-x-run-20261202T174512")
+	if got != want {
+		t.Fatalf("fallback directory: got %s, want %s", got, want)
+	}
+	if filepath.Dir(got) != filepath.Dir(dir) {
+		t.Fatalf("fallback is not a sibling of the entry directory: %s", got)
+	}
+}
+
 func newFakeScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
