@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 
 	"time"
 
@@ -11,10 +13,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -82,6 +86,40 @@ func NewSandboxManager(c client.Client, reader client.Reader, config *configurat
 	}
 }
 
+// setupExecutionRBAC records every possible spoke namespace before granting access.
+// A restarted cleanup can then check even a partially created Role/RoleBinding pair.
+func (m *SandboxManager) setupExecutionRBAC(ctx context.Context, run *agenticv1alpha1.AgenticRun, rbac *agenticv1alpha1.RBACResult, spoke *SpokeAccess) error {
+	if spoke != nil {
+		if targets := rbacTargetNamespaces(rbac); len(targets) > 0 {
+			// Reader setup may already have advanced the hub resource version.
+			base, err := m.requireRunnableRun(ctx, run)
+			if err != nil {
+				return err
+			}
+			names := append(annotatedRBACNamespaces(base), targets...)
+			slices.Sort(names)
+			updated := base.DeepCopy()
+			if updated.Annotations == nil {
+				updated.Annotations = make(map[string]string)
+			}
+			updated.Annotations[rbacNamespacesAnnotation] = strings.Join(slices.Compact(names), ",")
+			if err := m.client.Patch(ctx, updated, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+				return fmt.Errorf("persist spoke RBAC namespaces: %w", err)
+			}
+			*run = *updated
+		}
+		return ensureExecutionRBAC(ctx, spoke.Client, run, rbac, spoke.Namespace, spokeExtraLabels(run.Name, run.Spec.TargetCluster))
+	}
+	base := run.DeepCopy()
+	if err := ensureExecutionRBAC(ctx, m.client, run, rbac, m.namespace, nil); err != nil {
+		return err
+	}
+	if err := m.client.Patch(ctx, run, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("persist RBAC annotation: %w", err)
+	}
+	return nil
+}
+
 func (m *SandboxManager) requireRunnableRun(ctx context.Context, run *agenticv1alpha1.AgenticRun) (*agenticv1alpha1.AgenticRun, error) {
 	if m.reader == nil {
 		return nil, fmt.Errorf("uncached API reader is required before sandbox creation")
@@ -123,6 +161,15 @@ func (m *SandboxManager) Create(
 		}()
 	}
 
+	if run.Spec.TargetCluster != "" {
+		owner, err := m.launchedSpokeSandbox(ctx, run, step)
+		if err != nil {
+			return "", err
+		}
+		if owner != nil {
+			return m.finishSandboxOwners(ctx, run, step, *owner)
+		}
+	}
 	span := trace.SpanFromContext(ctx)
 
 	// Resolve spoke access once for the entire Create flow.
@@ -171,24 +218,9 @@ func (m *SandboxManager) Create(
 	if step == "execution" && agentCtx != nil && agentCtx.ApprovedOption != nil {
 		rbac := &agentCtx.ApprovedOption.RBAC
 		if len(rbac.NamespaceScoped) > 0 || len(rbac.ClusterScoped) > 0 {
-			// Execution RBAC targets spoke when targetCluster is set.
-			rbacClient := m.client
-			rbacNS := m.namespace
-			var extraLabels map[string]string
-			if spoke != nil {
-				rbacClient = spoke.Client
-				rbacNS = spoke.Namespace
-				extraLabels = spokeExtraLabels(run.Name, run.Spec.TargetCluster)
-			}
-			base := run.DeepCopy()
-			if err := ensureExecutionRBAC(ctx, rbacClient, run, rbac, rbacNS, extraLabels); err != nil {
+			if err := m.setupExecutionRBAC(ctx, run, rbac, spoke); err != nil {
 				createErr = err
 				return "", err
-			}
-			// Annotation is persisted on hub (run lives on hub).
-			if err := m.client.Patch(ctx, run, client.MergeFrom(base)); err != nil {
-				createErr = fmt.Errorf("persist RBAC annotation: %w", err)
-				return "", createErr
 			}
 		}
 	}
@@ -246,36 +278,42 @@ func (m *SandboxManager) Create(
 	}
 
 	name = fmt.Sprintf("ls-%s-%s", step, run.UID)
-	var ownerRef metav1.OwnerReference
+	ownerRef := metav1.OwnerReference{APIVersion: "v1", Kind: "Pod"}
 	if cfg.Sandbox.Mode == sandboxModeSandboxClaim {
-		claimName, claimUID, err := m.createSandboxClaim(ctx, run, name, step, podSpec)
-		if err != nil {
-			createErr = err
-			return "", err
-		}
-		ownerRef = metav1.OwnerReference{
-			APIVersion: smClaimGVK.GroupVersion().String(),
-			Kind:       smClaimGVK.Kind,
-			Name:       claimName,
-			UID:        claimUID,
-		}
-		name = claimName
+		ownerRef.APIVersion, ownerRef.Kind = smClaimGVK.GroupVersion().String(), smClaimGVK.Kind
+		ownerRef.Name, ownerRef.UID, err = m.createSandboxClaim(ctx, run, name, step, podSpec)
 	} else {
-		podName, podUID, err := m.createBarePod(ctx, run, name, step, podSpec)
-		if err != nil {
-			createErr = err
-			return "", err
-		}
-		ownerRef = metav1.OwnerReference{
-			APIVersion: "v1",
-			Kind:       "Pod",
-			Name:       podName,
-			UID:        podUID,
-		}
-		name = podName
+		ownerRef.Name, ownerRef.UID, err = m.createBarePod(ctx, run, name, step, podSpec)
 	}
 
+	if err != nil {
+		if spoke != nil {
+			// Recover the owner if Create committed despite the error.
+			checkCtx, cancel := cleanupContext(ctx)
+			defer cancel()
+			owner, lookupErr := m.launchedSpokeSandbox(checkCtx, run, step)
+			if lookupErr != nil {
+				return "", fmt.Errorf("%w; confirm workload: %w", err, lookupErr)
+			}
+			if owner != nil {
+				return m.finishSandboxOwners(checkCtx, run, step, *owner)
+			}
+			// NotFound is a snapshot: a timed-out request may still commit
+			// after the read. Preserve its dependencies unless the API server
+			// explicitly rejected the request.
+			if !definitiveCreateRejection(err) {
+				return "", err
+			}
+		}
+		createErr = err
+		return "", err
+	}
 	span.AddEvent("sandbox.pod.created")
+	return m.finishSandboxOwners(ctx, run, step, ownerRef)
+}
+
+func (m *SandboxManager) finishSandboxOwners(ctx context.Context, run *agenticv1alpha1.AgenticRun, step string, ownerRef metav1.OwnerReference) (string, error) {
+	name := ownerRef.Name
 
 	// Post-workload owner-ref updates. These do NOT set createErr because
 	// the workload is already running — cleanupOnCreateFailure must not
@@ -289,12 +327,61 @@ func (m *SandboxManager) Create(
 	}
 	// Skip SA owner ref for spoke SAs — cross-cluster owner refs don't work.
 	// Spoke SA cleanup is explicit via Release/finalizer path.
-	if spoke == nil {
-		if err := m.setSAOwner(ctx, serviceAccount, ownerRef); err != nil {
+	if run.Spec.TargetCluster == "" {
+		if err := m.setSAOwner(ctx, sandboxSAName(run, step), ownerRef); err != nil {
 			return name, err
 		}
 	}
 	return name, nil
+}
+
+func definitiveCreateRejection(err error) bool {
+	return apierrors.IsBadRequest(err) || apierrors.IsInvalid(err) || apierrors.IsForbidden(err) ||
+		apierrors.IsUnauthorized(err) || apierrors.IsAlreadyExists(err) || apierrors.IsNotFound(err) ||
+		apierrors.IsConflict(err) || apierrors.IsMethodNotSupported(err) || apierrors.IsTooManyRequests(err)
+}
+
+// Check both launch modes: configuration may have changed since the workload
+// was created, and its name may not yet have reached run status.
+func (m *SandboxManager) launchedSpokeSandbox(ctx context.Context, run *agenticv1alpha1.AgenticRun, step string) (*metav1.OwnerReference, error) {
+	key := client.ObjectKey{Namespace: m.namespace, Name: fmt.Sprintf("ls-%s-%s", step, run.UID)}
+	timeout := m.deletionTimeout
+	if timeout == 0 {
+		timeout = sandboxDeletionTimeout
+	}
+	var owner *metav1.OwnerReference
+	waiting := false
+	err := wait.PollUntilContextTimeout(ctx, 2*time.Second, timeout, true, func(ctx context.Context) (bool, error) {
+		if waiting {
+			if _, err := m.requireRunnableRun(ctx, run); err != nil {
+				return false, err
+			}
+		}
+		claim := &unstructured.Unstructured{}
+		claim.SetGroupVersionKind(smClaimGVK)
+		for _, obj := range []client.Object{claim, &corev1.Pod{}} {
+			if err := m.reader.Get(ctx, key, obj); err != nil {
+				if apierrors.IsNotFound(err) || (obj == claim && apimeta.IsNoMatchError(err)) {
+					continue
+				}
+				return false, err
+			}
+			if !metav1.IsControlledBy(obj, run) || obj.GetLabels()[LabelRun] != string(run.UID) || obj.GetLabels()[LabelStep] != step {
+				return false, fmt.Errorf("sandbox %s has unexpected ownership", key)
+			}
+			if !obj.GetDeletionTimestamp().IsZero() {
+				waiting = true
+				return false, nil
+			}
+			owner = &metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: key.Name, UID: obj.GetUID()}
+			if obj == claim {
+				owner.APIVersion, owner.Kind = smClaimGVK.GroupVersion().String(), smClaimGVK.Kind
+			}
+			break
+		}
+		return true, nil
+	})
+	return owner, err
 }
 
 // ensureSA creates a per-step ServiceAccount and adds it to reader
@@ -314,18 +401,12 @@ func (m *SandboxManager) ensureSA(ctx context.Context, run *agenticv1alpha1.Agen
 				Labels:    spokeLabels(string(run.UID), run.Name, run.Spec.TargetCluster, step+"-sa"),
 			},
 		}
-		created := false
 		if err := spoke.Client.Create(ctx, sa); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
 				return "", fmt.Errorf("%s %s: %w", ErrCreateSandboxSA, saName, err)
 			}
-		} else {
-			created = true
 		}
-		if err := addReaderSubjectOnSpoke(ctx, spoke.Client, string(run.UID), step, saName, spoke.Namespace, spokeExtraLabels(run.Name, run.Spec.TargetCluster)); err != nil {
-			if created {
-				_ = spoke.Client.Delete(ctx, sa)
-			}
+		if err := m.ensureSpokeReaderBindings(ctx, run, step, spoke); err != nil {
 			return "", err
 		}
 		// Request a 24h bound token for the spoke SA. This token is embedded
@@ -489,7 +570,7 @@ func (m *SandboxManager) cleanupOnCreateFailure(ctx context.Context, run *agenti
 	}
 	// SA + reader CRBs + execution RBAC cleanup via shared function.
 	if serviceAccount != "" {
-		if err := cleanupStepRBAC(ctx, spoke, m.client, m.namespace, run, step); err != nil {
+		if err := cleanStepAccess(ctx, spoke, m.client, m.namespace, run, step, true); err != nil {
 			log.Error(err, "cleanup: step RBAC cleanup", LogKeyName, serviceAccount)
 		}
 	}
@@ -558,7 +639,7 @@ func (m *SandboxManager) createBarePod(
 		return "", "", err
 	}
 	if err := m.client.Create(ctx, pod); err != nil {
-		if !apierrors.IsAlreadyExists(err) {
+		if run.Spec.TargetCluster != "" || !apierrors.IsAlreadyExists(err) {
 			return "", "", fmt.Errorf("%s %s: %w", errCreatePod, step, err)
 		}
 
@@ -706,7 +787,7 @@ func (m *SandboxManager) createSandboxClaim(
 		return "", "", err
 	}
 	if err := m.client.Create(ctx, claim); err != nil {
-		if apierrors.IsAlreadyExists(err) {
+		if run.Spec.TargetCluster == "" && apierrors.IsAlreadyExists(err) {
 			existing := &unstructured.Unstructured{}
 			existing.SetGroupVersionKind(smClaimGVK)
 			if getErr := m.client.Get(ctx, types.NamespacedName{Name: name, Namespace: m.namespace}, existing); getErr != nil {

@@ -53,6 +53,8 @@ type AgentCaller interface {
 	Execute(ctx context.Context, run *agenticv1alpha1.AgenticRun, step resolvedStep, option *agenticv1alpha1.RemediationOption) error
 	Verify(ctx context.Context, run *agenticv1alpha1.AgenticRun, step resolvedStep, option *agenticv1alpha1.RemediationOption, exec *ExecutionOutput) error
 	Escalate(ctx context.Context, run *agenticv1alpha1.AgenticRun, step resolvedStep) error
+	ReleaseSpokeRunAccess(ctx context.Context, run *agenticv1alpha1.AgenticRun) error
+	ReleaseSandboxWorkloads(ctx context.Context, run *agenticv1alpha1.AgenticRun, zeroGrace bool) error
 	ReleaseSandboxes(ctx context.Context, run *agenticv1alpha1.AgenticRun, zeroGrace bool) error
 	ReleaseSandbox(ctx context.Context, run *agenticv1alpha1.AgenticRun, step string) error
 }
@@ -76,6 +78,12 @@ func (s *StubAgentCaller) Escalate(_ context.Context, _ *agenticv1alpha1.Agentic
 	return nil
 }
 
+func (s *StubAgentCaller) ReleaseSpokeRunAccess(context.Context, *agenticv1alpha1.AgenticRun) error {
+	return nil
+}
+func (s *StubAgentCaller) ReleaseSandboxWorkloads(context.Context, *agenticv1alpha1.AgenticRun, bool) error {
+	return nil
+}
 func (s *StubAgentCaller) ReleaseSandboxes(_ context.Context, _ *agenticv1alpha1.AgenticRun, _ bool) error {
 	return nil
 }

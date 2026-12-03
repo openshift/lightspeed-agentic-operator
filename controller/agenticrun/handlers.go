@@ -107,9 +107,12 @@ func (r *AgenticRunReconciler) handleRevision(
 		return ctrl.Result{}, nil
 	}
 
-	if run.Labels[terminalTTLLabel] != "" {
+	if run.Labels[terminalTTLLabel] != "" || run.Annotations[terminalSpokeComplete] != "" || run.Annotations[terminalSpokeExpired] != "" || run.Annotations[terminalSpokeDebugStart] != "" {
 		base := run.DeepCopy()
 		delete(run.Labels, terminalTTLLabel)
+		delete(run.Annotations, terminalSpokeComplete)
+		delete(run.Annotations, terminalSpokeExpired)
+		delete(run.Annotations, terminalSpokeDebugStart)
 		if err := r.Patch(ctx, run, client.MergeFrom(base)); err != nil {
 			return ctrl.Result{}, fmt.Errorf("%s: %w", ErrClearTerminalLabel, err)
 		}
@@ -321,44 +324,6 @@ func (r *AgenticRunReconciler) handleVerification(
 	return ctrl.Result{}, nil
 }
 
-// handleFailed performs RBAC cleanup for system failures.
-// Audit emission is handled by handleTerminalCleanup which is called after this.
-func (r *AgenticRunReconciler) handleFailed(
-	ctx context.Context,
-	run *agenticv1alpha1.AgenticRun,
-) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-	log.Info("handling system failure (terminal)")
-
-	if preserveFailedSandbox(run) {
-		log.Info("preserving failed sandbox for debugging")
-		return ctrl.Result{}, nil
-	}
-
-	spoke, spokeErr := spokeAccessForRun(ctx, r.Client, run, r.Namespace)
-	if spokeErr != nil {
-		log.Error(spokeErr, "RBAC cleanup: spoke unreachable")
-	}
-
-	// Clean SAs, reader CRBs, and execution RBAC for all steps.
-	// Spoke: per-run CRBs + SAs on spoke. Hub: per-run CRBs + execution RBAC.
-	for _, step := range []string{"analysis", "execution", "verification", "escalation"} {
-		// Hub path: only clean execution RBAC if annotation is present (SAs are GC'd via owner refs).
-		// Spoke path: always clean all steps.
-		if spoke == nil && step != "execution" {
-			continue
-		}
-		if spoke == nil && run.Annotations[rbacNamespacesAnnotation] == "" {
-			continue
-		}
-		if err := cleanupStepRBAC(ctx, spoke, r.Client, r.Namespace, run, step); err != nil {
-			log.Error(err, "RBAC cleanup on failure", LogKeyStep, step)
-		}
-	}
-
-	return ctrl.Result{}, nil
-}
-
 func (r *AgenticRunReconciler) handleSuspensionAt(
 	ctx context.Context,
 	run *agenticv1alpha1.AgenticRun,
@@ -520,6 +485,14 @@ func (r *AgenticRunReconciler) suspensionCleanupPass(
 	report, cleanupErr := r.Sandbox.CleanupSuspension(passCtx, run.UID, nil)
 	remoteEvidence := RemoteExecutionEvidence(run)
 	if len(remoteEvidence) != 0 && r.Agent != nil {
+		// Named cleanup prunes inventory. Preserve the evidence before that
+		// happens so a later stop pass cannot certify remote access removal.
+		if run.Annotations[spokeReaderAnnotation] != "" && run.Annotations[suspensionReaderEvidence] == "" {
+			if err := r.patchCleanupMarker(passCtx, run, suspensionReaderEvidence, "true"); err != nil {
+				cancel()
+				return report, err, remoteEvidence
+			}
+		}
 		if err := r.Agent.ReleaseSandboxes(passCtx, run, true); err != nil {
 			logf.FromContext(ctx).Error(
 				err,
@@ -725,6 +698,9 @@ func RemoteExecutionEvidence(run *agenticv1alpha1.AgenticRun) []string {
 		return nil
 	}
 	var evidence []string
+	if run.Annotations[spokeReaderAnnotation] != "" || run.Annotations[suspensionReaderEvidence] != "" {
+		evidence = append(evidence, "remote spoke reader inventory")
+	}
 	for _, step := range []struct {
 		name string
 		info agenticv1alpha1.SandboxInfo

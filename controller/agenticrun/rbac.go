@@ -67,99 +67,12 @@ func readerBindingReferencesServiceAccount(obj interface{}, namespace string) bo
 	return false
 }
 
-// Spoke reader CRB names — created by the hub operator's provisioner during
-// spoke registration (lightspeed-hub/internal/provisioner/spoke.go). Known
-// and stable, so we hardcode them instead of using the process-global
-// discovery cache (which is hub-only). If the hub operator renames these,
-// this must be updated to match.
-var spokeReaderBindingNames = []string{
-	"lightspeed-hub:cluster-reader",
-	"lightspeed-hub:cluster-monitoring-view",
-}
-
 // perRunCRBName returns the name for a per-run ClusterRoleBinding created
 // from a source CRB. Format: ls-reader-{step}-{runUID}-{index}.
 // Each source CRB gets its own per-run CRB so there are no concurrent
 // mutations on shared resources.
 func perRunCRBName(runUID, step string, index int) string {
 	return truncateK8sName(fmt.Sprintf("ls-reader-%s-%s-%d", stepAbbrev(step), runUID, index))
-}
-
-// addReaderSubjectOnSpoke creates per-run ClusterRoleBindings on the spoke,
-// one for each source CRB. Each per-run CRB copies the RoleRef from its
-// source and has a single subject: the per-step SA. Source CRBs are never
-// modified. Idempotent (Create + ignore AlreadyExists).
-func addReaderSubjectOnSpoke(ctx context.Context, spokeClient client.Client, runUID, step, saName, spokeNS string, extraLabels map[string]string) error {
-	subject := rbacv1.Subject{
-		Kind:      rbacv1.ServiceAccountKind,
-		Name:      saName,
-		Namespace: spokeNS,
-	}
-
-	var created []string // track for rollback on partial failure
-	for i, sourceName := range spokeReaderBindingNames {
-		// Read source CRB for its RoleRef.
-		source := &rbacv1.ClusterRoleBinding{}
-		if err := spokeClient.Get(ctx, client.ObjectKey{Name: sourceName}, source); err != nil {
-			cleanupCreatedCRBs(ctx, spokeClient, created)
-			return fmt.Errorf("%s: get source %s: %w", ErrAddReaderSubject, sourceName, err)
-		}
-
-		crbName := perRunCRBName(runUID, step, i)
-		labels := rbacLabels(runUID, "reader-rbac")
-		for k, v := range extraLabels {
-			labels[k] = v
-		}
-
-		crb := &rbacv1.ClusterRoleBinding{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   crbName,
-				Labels: labels,
-			},
-			RoleRef:  source.RoleRef,
-			Subjects: []rbacv1.Subject{subject},
-		}
-		if err := spokeClient.Create(ctx, crb); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				// Don't track pre-existing CRBs for rollback —
-				// we didn't create them, so we shouldn't delete them.
-				continue
-			}
-			cleanupCreatedCRBs(ctx, spokeClient, created)
-			return fmt.Errorf("%s %s: %w", ErrCreateClusterRoleBinding, crbName, err)
-		}
-		created = append(created, crbName)
-	}
-	return nil
-}
-
-// cleanupCreatedCRBs is a rollback helper for addReaderSubjectOnSpoke —
-// deletes per-run CRBs created before a failure. Best-effort.
-func cleanupCreatedCRBs(ctx context.Context, c client.Client, names []string) {
-	log := logf.FromContext(ctx)
-	for _, name := range names {
-		if err := deleteIfExists(ctx, c, &rbacv1.ClusterRoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
-		}); err != nil {
-			log.Error(err, "rollback: failed to delete per-run CRB", LogKeyName, name)
-		}
-	}
-}
-
-// removeReaderSubjectOnSpoke deletes per-run ClusterRoleBindings created by
-// addReaderSubjectOnSpoke. Processes all CRBs even if one fails (best-effort
-// cleanup). Idempotent (ignore NotFound).
-func removeReaderSubjectOnSpoke(ctx context.Context, spokeClient client.Client, runUID, step string) error {
-	var firstErr error
-	for i := range spokeReaderBindingNames {
-		crbName := perRunCRBName(runUID, step, i)
-		if err := deleteIfExists(ctx, spokeClient, &rbacv1.ClusterRoleBinding{
-			ObjectMeta: metav1.ObjectMeta{Name: crbName},
-		}); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("%s %s: %w", ErrDeleteClusterRoleBinding, crbName, err)
-		}
-	}
-	return firstErr
 }
 
 // resolveReaderBindings returns all ClusterRoleBindings that list the
@@ -378,7 +291,8 @@ func ensureExecutionRBAC(
 	if len(rbacResult.NamespaceScoped) > 0 {
 		targetNS := rbacTargetNamespaces(rbacResult)
 
-		if len(targetNS) > 0 {
+		// Spoke setup has already persisted the union across attempts.
+		if len(targetNS) > 0 && run.Spec.TargetCluster == "" {
 			if run.Annotations == nil {
 				run.Annotations = make(map[string]string)
 			}
@@ -434,31 +348,32 @@ func ensureExecutionRBAC(
 	return nil
 }
 
-// cleanupExecutionRBAC removes all RBAC resources and the per-run SA created for
+// cleanupExecutionRBAC removes the Roles and bindings created for
 // a run's execution. Uses the annotation to find namespaces (survives retry clearing Steps).
 func cleanupExecutionRBAC(ctx context.Context, c client.Client, run *agenticv1alpha1.AgenticRun) error {
 	roleName := executionRoleName(string(run.UID))
 
-	nsList := annotatedRBACNamespaces(run)
-
-	for _, ns := range nsList {
-		if err := deleteIfExists(ctx, c, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: roleName, Namespace: ns}}); err != nil {
-			return fmt.Errorf("%s %s: %w", ErrDeleteRoleBinding, ns, err)
-		}
-		if err := deleteIfExists(ctx, c, &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: roleName, Namespace: ns}}); err != nil {
-			return fmt.Errorf("%s %s: %w", ErrDeleteRole, ns, err)
+	var errs []error
+	remove := func(kind string, obj client.Object) {
+		if err := deleteStepObject(ctx, c, run, "execution-rbac", obj); err != nil {
+			failure := fmt.Errorf("%s %s: %w", kind, client.ObjectKeyFromObject(obj), err)
+			errs = append(errs, failure)
+			logf.FromContext(ctx).Error(err, "execution RBAC cleanup failed", "run", client.ObjectKeyFromObject(run), "runUID", run.UID, "targetCluster", run.Spec.TargetCluster, "kind", kind, "name", obj.GetName(), "namespace", obj.GetNamespace())
 		}
 	}
-
-	crName := clusterRoleName(string(run.UID))
-	if err := deleteIfExists(ctx, c, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: crName}}); err != nil {
-		return fmt.Errorf("%s %s: %w", ErrDeleteClusterRoleBinding, crName, err)
+	for _, ns := range annotatedRBACNamespaces(run) {
+		meta := metav1.ObjectMeta{Name: roleName, Namespace: ns}
+		remove("RoleBinding", &rbacv1.RoleBinding{ObjectMeta: meta})
+		remove("Role", &rbacv1.Role{ObjectMeta: meta})
 	}
-	if err := deleteIfExists(ctx, c, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: crName}}); err != nil {
-		return fmt.Errorf("%s %s: %w", ErrDeleteClusterRole, crName, err)
+	meta := metav1.ObjectMeta{Name: clusterRoleName(string(run.UID))}
+	remove("ClusterRoleBinding", &rbacv1.ClusterRoleBinding{ObjectMeta: meta})
+	remove("ClusterRole", &rbacv1.ClusterRole{ObjectMeta: meta})
+	if report := executionReport(ctx); report != nil && run.Spec.TargetCluster != "" {
+		report.attempted = true
+		report.failures = append(report.failures, errs...)
 	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 func annotatedRBACNamespaces(run *agenticv1alpha1.AgenticRun) []string {
@@ -472,9 +387,38 @@ func annotatedRBACNamespaces(run *agenticv1alpha1.AgenticRun) []string {
 	return strings.Split(val, ",")
 }
 
-func deleteIfExists(ctx context.Context, c client.Client, obj client.Object) error {
-	if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
-		return err
+var errUnexpectedOwnership = errors.New("ownership mismatch; object left untouched")
+
+func deleteStepObject(ctx context.Context, c client.Client, run *agenticv1alpha1.AgenticRun, component string, obj client.Object) error {
+	if run.Spec.TargetCluster == "" {
+		if err := client.IgnoreNotFound(c.Delete(ctx, obj)); err != nil {
+			return fmt.Errorf("delete: %w", err)
+		}
+		return nil
+	}
+	key := client.ObjectKeyFromObject(obj)
+	if err := c.Get(ctx, key, obj); err != nil {
+		if client.IgnoreNotFound(err) == nil {
+			return nil
+		}
+		return fmt.Errorf("get: %w", err)
+	}
+	for k, v := range spokeLabels(string(run.UID), run.Name, run.Spec.TargetCluster, component) {
+		if obj.GetLabels()[k] != v {
+			return fmt.Errorf("check spoke %T %s: %w", obj, key, errUnexpectedOwnership)
+		}
+	}
+	uid, rv := obj.GetUID(), obj.GetResourceVersion()
+	if err := c.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("delete: %w", err)
+	}
+	// Delete acceptance for a finalized grant is not removal. Let the next
+	// named pass confirm absence without waiting here or touching finalizers.
+	if component == "execution-rbac" && len(obj.GetFinalizers()) != 0 {
+		return fmt.Errorf("delete pending finalizers: %s", strings.Join(obj.GetFinalizers(), ","))
 	}
 	return nil
 }
@@ -576,7 +520,7 @@ func setResultRBACOwner(ctx context.Context, c client.Client, runUID, step strin
 		return fmt.Errorf("get result Role %s: %w", roleName, err)
 	}
 	baseRole := role.DeepCopy()
-	role.OwnerReferences = append(role.OwnerReferences, owner)
+	role.OwnerReferences = []metav1.OwnerReference{owner}
 	if err := c.Patch(ctx, role, client.MergeFrom(baseRole)); err != nil {
 		return fmt.Errorf("set owner on result Role %s: %w", roleName, err)
 	}
@@ -586,7 +530,7 @@ func setResultRBACOwner(ctx context.Context, c client.Client, runUID, step strin
 		return fmt.Errorf("get result RoleBinding %s: %w", roleName, err)
 	}
 	baseBinding := binding.DeepCopy()
-	binding.OwnerReferences = append(binding.OwnerReferences, owner)
+	binding.OwnerReferences = []metav1.OwnerReference{owner}
 	if err := c.Patch(ctx, binding, client.MergeFrom(baseBinding)); err != nil {
 		return fmt.Errorf("set owner on result RoleBinding %s: %w", roleName, err)
 	}
