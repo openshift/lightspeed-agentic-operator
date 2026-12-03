@@ -462,3 +462,122 @@ func requiredSet(v any) map[string]bool {
 	}
 	return out
 }
+
+// TestSchemasCoverCRDRBACMinItems guards OLS-3465: the CRD requires
+// RBACRule apiGroups/resources/verbs to be non-empty (MinItems=1), and the
+// LLM analysis output schema must declare the same minItems so structured
+// output and shaping validation reject hedged empty-array rules at the
+// source instead of losing the entire AnalysisResult at publish.
+func TestSchemasCoverCRDRBACMinItems(t *testing.T) {
+	crdPath := filepath.Join(crdBasesDir(t), "agentic.openshift.io_analysisresults.yaml")
+	raw, err := os.ReadFile(crdPath)
+	if err != nil {
+		t.Fatalf("read CRD: %v", err)
+	}
+
+	var crd apiextensionsv1.CustomResourceDefinition
+	if err := yaml.Unmarshal(raw, &crd); err != nil {
+		t.Fatalf("unmarshal CRD: %v", err)
+	}
+
+	var llm map[string]any
+	if err := json.Unmarshal(AnalysisOutputSchema, &llm); err != nil {
+		t.Fatalf("unmarshal LLM schema: %v", err)
+	}
+
+	comparedVersions := 0
+	for _, v := range crd.Spec.Versions {
+		if v.Schema == nil || v.Schema.OpenAPIV3Schema == nil {
+			continue
+		}
+		status, ok := v.Schema.OpenAPIV3Schema.Properties["status"]
+		if !ok {
+			t.Errorf("CRD version %s is missing status", v.Name)
+			continue
+		}
+		options, ok := status.Properties["options"]
+		if !ok || options.Items == nil || options.Items.Schema == nil {
+			t.Errorf("CRD version %s is missing status.options items", v.Name)
+			continue
+		}
+		rbac, ok := options.Items.Schema.Properties["rbac"]
+		if !ok {
+			t.Errorf("CRD version %s is missing status.options[].rbac", v.Name)
+			continue
+		}
+		comparedVersions++
+		for _, scope := range []string{"namespaceScoped", "clusterScoped"} {
+			scopeProps, ok := rbac.Properties[scope]
+			if !ok || scopeProps.Items == nil || scopeProps.Items.Schema == nil {
+				t.Errorf("CRD version %s options[].rbac is missing %s rules", v.Name, scope)
+				continue
+			}
+			crdRule := scopeProps.Items.Schema
+			llmRuleProps, ok := digObject(llm, "properties", "options", "items", "properties", "rbac", "properties", scope, "items", "properties")
+			if !ok {
+				t.Errorf("LLM schema is missing options[].rbac.%s items properties", scope)
+				continue
+			}
+			for _, field := range []string{"apiGroups", "resources", "verbs"} {
+				crdField, ok := crdRule.Properties[field]
+				if !ok {
+					t.Errorf("CRD options[].rbac.%s[] is missing %s", scope, field)
+					continue
+				}
+				if crdField.MinItems == nil || *crdField.MinItems != 1 {
+					t.Errorf("CRD options[].rbac.%s[].%s must set MinItems=1", scope, field)
+				}
+				llmField, ok := llmRuleProps[field].(map[string]any)
+				if !ok {
+					t.Errorf("LLM schema options[].rbac.%s[] is missing %s", scope, field)
+					continue
+				}
+				if minItems, ok := llmField["minItems"].(float64); !ok || minItems != 1 {
+					t.Errorf("LLM schema options[].rbac.%s[].%s must declare minItems: 1 to match the CRD", scope, field)
+				}
+				// Item minLength: the CRD requires non-empty strings for resources
+				// and verbs. apiGroups items have no minLength because "" is the
+				// valid core API group.
+				crdItems := crdField.Items
+				llmItems, _ := llmField["items"].(map[string]any)
+				llmItemMinLen, llmHasItemMinLen := llmItems["minLength"].(float64)
+				if field == "apiGroups" {
+					if crdItems != nil && crdItems.Schema != nil && crdItems.Schema.MinLength != nil {
+						t.Errorf("CRD options[].rbac.%s[].apiGroups items must not set minLength (empty string is the core group)", scope)
+					}
+					if llmHasItemMinLen {
+						t.Errorf("LLM schema options[].rbac.%s[].apiGroups items must not set minLength (empty string is the core group)", scope)
+					}
+				} else {
+					if crdItems == nil || crdItems.Schema == nil || crdItems.Schema.MinLength == nil || *crdItems.Schema.MinLength != 1 {
+						t.Errorf("CRD options[].rbac.%s[].%s items must set minLength=1", scope, field)
+					}
+					if !llmHasItemMinLen || llmItemMinLen != 1 {
+						t.Errorf("LLM schema options[].rbac.%s[].%s items must declare minLength: 1 to match the CRD", scope, field)
+					}
+				}
+			}
+			// justification: required with minLength=1 on both sides; a hedged
+			// empty justification must fail validation, not just publish.
+			crdJust, ok := crdRule.Properties["justification"]
+			if !ok {
+				t.Errorf("CRD options[].rbac.%s[] is missing justification", scope)
+			} else {
+				if crdJust.MinLength == nil || *crdJust.MinLength != 1 {
+					t.Errorf("CRD options[].rbac.%s[].justification must set minLength=1", scope)
+				}
+			}
+			llmJust, ok := llmRuleProps["justification"].(map[string]any)
+			if !ok {
+				t.Errorf("LLM schema options[].rbac.%s[] is missing justification", scope)
+			} else {
+				if minLen, ok := llmJust["minLength"].(float64); !ok || minLen != 1 {
+					t.Errorf("LLM schema options[].rbac.%s[].justification must declare minLength: 1 to match the CRD", scope)
+				}
+			}
+		}
+	}
+	if comparedVersions == 0 {
+		t.Error("no CRD versions with an RBAC-bearing schema were compared; test ran no assertions")
+	}
+}
