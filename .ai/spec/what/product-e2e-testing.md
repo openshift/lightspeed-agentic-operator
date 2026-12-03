@@ -208,10 +208,11 @@ belong to evals (epic OLS-3758).
     because the analysis found nothing to do (`NoActionRequired`, noted in
     the summary). Smoke checks that the service runs with the model, not the
     quality of the analysis: content, RCA correctness and tool-call counts
-    are not asserted. Checks that finish after the deadline do not count. Observed times to
-    `Proposed` for the smoke scenario are 35-140s in nightly product E2E and
-    166-204s in the first smoke runs (including the skill-image pull); 8m
-    leaves headroom for slower extras, so a timeout indicates a hang. Failed
+    are not asserted. Checks that finish after the deadline do not count.
+    Observed times to `Proposed` for the smoke scenario are 35-140s in
+    nightly product E2E and 101-205s in local smoke runs (including the
+    skill-image pull); 8m leaves headroom for slower extras. A timeout means
+    the deadline was missed, which may be a hang or a very slow model. Failed
     sandboxes are kept with `agentic.openshift.io/preserve-sandbox` until the
     entry's run is deleted.
 13. A failing entry MUST NOT stop the remaining entries. The job exits
@@ -258,11 +259,15 @@ belong to evals (epic OLS-3758).
     rows; in the JSON they are kept in a separate `swapped` array so that
     `modelversions swap` never reads them as a last run. Secret contents and
     known credentials MUST NOT appear in artifacts: the test writes raw
-    diagnostics to private staging outside `$ARTIFACT_DIR`, and they are
-    published there only after redaction succeeds. A configured credential
-    file that cannot be read at redaction time fails the redaction. If
-    redaction fails, no artifacts are published. Each entry starts from an
-    empty directory.
+    diagnostics and the runner writes the redacted test output to private
+    staging outside `$ARTIFACT_DIR`; they are published there only after
+    redaction succeeds. A configured credential file that cannot be read when
+    redaction starts fails the redaction, both for the live output filter
+    and for the artifact scrub. If redaction fails, no artifacts are
+    published. Each entry starts from an empty directory, and two catalog
+    entries that would share one directory fail the run before setup.
+    Publication replaces the runner-owned `smoke` tree and summary files
+    from any earlier run in `$ARTIFACT_DIR`; unrelated artifacts are kept.
 17. The job runs on Konflux as an optional (non-gating)
     `IntegrationTestScenario` named `agentic-model-smoke`. It uses the same
     nightly snapshot trigger as `agentic-product-e2e`.

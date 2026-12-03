@@ -324,6 +324,18 @@ class SmokeRunnerTests(unittest.TestCase):
         self.assertIn("at least 1s", result.stderr)
         self.assertFalse((self.calls / "deploy").exists())
 
+    def test_publication_replaces_previous_run_artifacts(self):
+        # A reused ARTIFACT_DIR (local re-run) must not keep files from an
+        # earlier run beside the current summary.
+        stale = self.artifacts / "smoke/openai/gpt-6-luna/old-run.log"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("stale")
+        (self.artifacts / "smoke-summary.md").write_text("old summary")
+        result = self.run_smoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(stale.exists())
+        self.assertNotIn("old summary", (self.artifacts / "smoke-summary.md").read_text())
+
     def test_credentials_redacted_from_output_and_artifacts(self):
         result = self.run_smoke()
         self.assertEqual(result.returncode, 0, result.stderr)

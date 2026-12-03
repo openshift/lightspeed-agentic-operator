@@ -291,6 +291,9 @@ if [[ -n "$STAGING_DIR" ]]; then
     # published, and smoke artifacts from an earlier run are removed too.
     # Strict: an unreadable key file fails the scrub instead of being skipped.
     if find "$STAGING_DIR" -type f -print0 | E2E_REDACT_STRICT=1 xargs -0 -r "${redact[@]}" --in-place; then
+        # Replace, not overlay: a reused ARTIFACT_DIR must not mix files
+        # from an earlier run into the current summary.
+        rm -rf "${ARTIFACT_DIR:?}/smoke" "${ARTIFACT_DIR:?}"/smoke-summary.*
         cp -a "$STAGING_DIR"/. "$ARTIFACT_DIR"/
     else
         log_error "Failed to redact smoke artifacts; removing them"

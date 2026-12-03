@@ -317,7 +317,7 @@ The runner configures the collector with its Postgres backend, because the defau
 
 ### Model compatibility smoke
 
-`make product-e2e-smoke` checks that each provider route still works with the models in the [model catalog](test/models/model-versions.yaml). It runs one analysis-only AgenticRun per (route, model) pair against the `smoke`-tagged troubleshooting scenario, and writes `smoke-summary.md` and `smoke-summary.json` to `ARTIFACT_DIR`. CI runs the whole matrix, which needs credentials for every route. Behavior, pass criteria and failure classes are specified in [product-e2e-testing.md](.ai/spec/what/product-e2e-testing.md#model-compatibility-smoke-ols-4817).
+`make product-e2e-smoke` checks that each provider route still works with the models in the [model catalog](test/models/model-versions.yaml). It runs one analysis-only AgenticRun per (route, model) pair against the `smoke`-tagged troubleshooting scenario, and writes `smoke-summary.md` and `smoke-summary.json` to `ARTIFACT_DIR`. Each run replaces the `smoke/` tree and summary files from any earlier run in `ARTIFACT_DIR`. CI runs the whole matrix, which needs credentials for every route. Behavior, pass criteria and failure classes are specified in [product-e2e-testing.md](.ai/spec/what/product-e2e-testing.md#model-compatibility-smoke-ols-4817).
 
 #### Run locally against one provider
 
