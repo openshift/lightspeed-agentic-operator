@@ -26,6 +26,7 @@ AI agents. Content is optimized for precision and machine consumption.
 | Look up a CRD field | `what/crd-api.md` |
 | Understand the approval system | `what/approval.md` |
 | Understand sandbox pod lifecycle | `what/sandbox-execution.md` |
+| Understand Agentic Watsonx CRD and handoff [PLANNED: OLS-3052] | `what/crd-api.md` rules 20b/21c; `what/sandbox-execution.md` rules 16–16b; parent `ols/.ai/spec/what/agentic-watsonx-provider.md` |
 | Understand product e2e testing | `what/product-e2e-testing.md` |
 | Run disconnected Gemma product e2e | `how/disconnected-product-e2e.md` |
 | Understand the model compatibility smoke job and model-versions file | `what/product-e2e-testing.md` (Model compatibility smoke) |
