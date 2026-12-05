@@ -197,8 +197,21 @@ make mc-product-e2e
 ```
 
 The test verifies Analysis, Execution and Verification against the spoke,
-checks a spoke-side proof, and cleans up its own run and namespace. If preflight
+checks a spoke-side proof, and cleans up its own run and namespace.
+
+It also covers configurable baseline reader RBAC (OLS-4632). This requires a hub
+with `spec.agentRBAC` (OLS-4685), an operator with per-spoke reader discovery
+(OLS-4686), and an OpenShift spoke serving PerformanceProfile and Tuned. Before
+the run, the test creates two `mc-e2e-<id>-*-reader` ClusterRoles on the spoke
+and temporarily appends them to the selected SpokeCluster's
+`spec.agentRBAC.additionalClusterRoles`. It checks that every phase receives
+dedicated bindings for `cluster-reader`, `cluster-monitoring-view` and both test
+roles, and can read PerformanceProfiles and Tuneds. It also checks that
+existing seed-SA bindings are unchanged. Cleanup restores the original
+`spec.agentRBAC` and deletes the test roles. Isolation between spokes is not
+covered here. If preflight
 finds multiple matching spokes, set `MC_SPOKE_NAME` to select one. Self-spoke
 runs can use the same kubeconfig for both variables, but do not validate
 connectivity between separate clusters. If cleanup fails, inspect the reported
-resources rather than deleting shared prerequisites.
+resources, including the SpokeCluster `spec.agentRBAC`, rather than deleting
+shared prerequisites.

@@ -169,6 +169,8 @@ func checkPrerequisites(t *testing.T) clusters {
 		{hub, "", "pods", "list", hubNamespace},
 		{hub, "", "pods", "watch", hubNamespace},
 		{hub, "", "configmaps", "get", hubNamespace},
+		{hub, "hub.openshift.io", "spokeclusters", "get", ""},
+		{hub, "hub.openshift.io", "spokeclusters", "patch", ""},
 		{spoke, "authorization.k8s.io", "subjectaccessreviews", "create", ""},
 		{spoke, "", "namespaces", "create", ""},
 		{spoke, "", "namespaces", "get", ""},
@@ -180,6 +182,9 @@ func checkPrerequisites(t *testing.T) clusters {
 		{spoke, "rbac.authorization.k8s.io", "clusterrolebindings", "get", ""},
 		{spoke, "rbac.authorization.k8s.io", "clusterrolebindings", "list", ""},
 		{spoke, "rbac.authorization.k8s.io", "clusterrolebindings", "watch", ""},
+		{spoke, "rbac.authorization.k8s.io", "clusterroles", "create", ""},
+		{spoke, "rbac.authorization.k8s.io", "clusterroles", "get", ""},
+		{spoke, "rbac.authorization.k8s.io", "clusterroles", "delete", ""},
 		{spoke, "rbac.authorization.k8s.io", "roles", "get", ""},
 		{spoke, "rbac.authorization.k8s.io", "roles", "list", ""},
 		{spoke, "rbac.authorization.k8s.io", "roles", "watch", ""},
@@ -200,7 +205,38 @@ func checkPrerequisites(t *testing.T) clusters {
 		}
 	}
 
+	if err := baselinePrerequisites(ctx, hub, spoke, name); err != nil {
+		t.Fatal(err)
+	}
+
 	return clusters{hub: hub, spoke: spoke, name: name}
+}
+
+// baselinePrerequisites checks, without persisting changes, that the hub accepts
+// spoke reader role additions and the spoke serves the inspected custom resources
+func baselinePrerequisites(ctx context.Context, hub, spoke client.Client, name string) error {
+	registration := &unstructured.Unstructured{}
+	registration.SetGroupVersionKind(hubGVK("SpokeCluster"))
+	if err := hub.Get(ctx, types.NamespacedName{Name: name}, registration); err != nil {
+		return fmt.Errorf("get SpokeCluster/%s: %w", name, err)
+	}
+	patched := registration.DeepCopy()
+	if err := unstructured.SetNestedStringSlice(patched.Object, []string{"mc-e2e-preflight-reader"}, "spec", "agentRBAC", "additionalClusterRoles"); err != nil {
+		return err
+	}
+	// strict validation rejects the patch instead of pruning an unknown field
+	if err := hub.Patch(ctx, patched, client.MergeFrom(registration), client.DryRunAll, client.FieldValidation("Strict")); err != nil {
+		return fmt.Errorf("SpokeCluster/%s does not accept spec.agentRBAC.additionalClusterRoles; the hub needs OLS-4685 (dry-run: %w)", name, err)
+	}
+	for _, gk := range []schema.GroupKind{
+		{Group: "performance.openshift.io", Kind: "PerformanceProfile"},
+		{Group: "tuned.openshift.io", Kind: "Tuned"},
+	} {
+		if _, err := spoke.RESTMapper().RESTMapping(gk); err != nil {
+			return fmt.Errorf("spoke does not serve %s; baseline RBAC coverage needs an OpenShift spoke with the Node Tuning Operator: %w", gk, err)
+		}
+	}
+	return nil
 }
 
 func requiredEnv(t *testing.T, key string) string {
