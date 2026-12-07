@@ -52,12 +52,11 @@ func createFixture(t *testing.T, c clusters, o *observer) *fixture {
 			Name: "mc-e2e-" + id, Namespace: hubNamespace, Labels: map[string]string{ownedLabel: id},
 		},
 		Spec: agenticv1alpha1.AgenticRunSpec{
-			TargetCluster:    c.name,
-			TargetNamespaces: []string{f.namespace.Name},
-			Request:          f.request(),
-			Analysis:         agenticv1alpha1.AgenticRunStep{Agent: "default"},
-			Execution:        agenticv1alpha1.AgenticRunStep{Agent: "default"},
-			Verification:     agenticv1alpha1.AgenticRunStep{Agent: "default"},
+			TargetCluster: c.name,
+			Request:       f.request(),
+			Analysis:      agenticv1alpha1.AgenticRunStep{Agent: "default"},
+			Execution:     agenticv1alpha1.AgenticRunStep{Agent: "default"},
+			Verification:  agenticv1alpha1.AgenticRunStep{Agent: "default"},
 		},
 	}
 
