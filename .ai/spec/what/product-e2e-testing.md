@@ -290,6 +290,25 @@ section records the operator's share.
 - **Out of scope:** same boundary as the troubleshooting scenarios above —
   sandbox output quality and behavioral correctness of fixes.
 
+### Single-cluster MCE setup (OLS-4687)
+
+`make mc-product-e2e-setup` (`scripts/mc-e2e-setup.sh`) prepares one fresh
+OpenShift 5 cluster as the hub and its own spoke (`hub-self`) in MCE mode, for
+local runs and Konflux ephemeral clusters. It installs MCE with every component
+the hub does not need disabled, imports the cluster, and deploys the agentic
+operator, the hub, the LLM fixtures and an all-Automatic approval policy. Sandbox
+Pods are resource-limited because the hub, MCE and sandboxes share the cluster.
+Without the alerts adapter enabled, the setup creates no runs of its own.
+See `run-e2e.md`.
+
+The Konflux pipeline `.tekton/integration-tests/pipelines/agentic-mc-e2e-pipeline.yaml`
+runs this setup and `make mc-product-e2e` for each operator build, on a HyperShift
+ephemeral OpenShift 5 cluster with one worker node. It takes the operator commit and
+image (and the sandbox and alerts adapter images when present) from the snapshot,
+uses the newest lightspeed-hub `main` build unless `hub-image` is set, and archives
+setup and test logs plus cluster diagnostics without Secrets. Its
+IntegrationTestScenario is managed outside this repository.
+
 ### Build tag
 
 Distinct from this repo's `e2e` / `product_e2e` tags. T1 files:
