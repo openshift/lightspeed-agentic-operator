@@ -35,6 +35,7 @@ AI agents. Content is optimized for precision and machine consumption.
 | Understand the kill switch / system config | `what/system-config.md` |
 | Navigate the controller codebase | `how/reconciler.md` |
 | Understand the CLI plugin | `how/cli.md` |
+| Read persisted CLI run details [OLS-4238] | `what/cli-run-details.md` |
 | Self-review before pushing a PR | `operator-self-review-checklist.md` |
 
 ## Cross-Reference

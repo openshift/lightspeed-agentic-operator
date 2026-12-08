@@ -79,11 +79,10 @@ func (o *GetOptions) Run(ctx context.Context) error {
 		return MarshalOutput(o.Out, p, o.output)
 	}
 
-	o.printDetail(p)
-	return nil
+	return o.printDetail(ctx, p)
 }
 
-func (o *GetOptions) printDetail(p *agenticv1alpha1.AgenticRun) {
+func (o *GetOptions) printDetail(ctx context.Context, p *agenticv1alpha1.AgenticRun) error {
 	w := o.Out
 
 	fmt.Fprintf(w, "Name:              %s\n", p.Name)
@@ -98,6 +97,16 @@ func (o *GetOptions) printDetail(p *agenticv1alpha1.AgenticRun) {
 		stepStatusFromConditions(p.Status.Steps.Analysis.Conditions, agenticv1alpha1.AgenticRunConditionAnalyzed))
 	for _, ref := range p.Status.Steps.Analysis.Results {
 		fmt.Fprintf(w, "  Result:          %s (outcome=%s)\n", ref.Name, ref.Outcome)
+		result := &agenticv1alpha1.AnalysisResult{}
+		available, err := o.getResult(ctx, p.Namespace, ref.Name, result)
+		if err != nil {
+			return err
+		}
+		if available {
+			if err := o.printAnalysisResult(result.Status); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Execution step
@@ -106,6 +115,16 @@ func (o *GetOptions) printDetail(p *agenticv1alpha1.AgenticRun) {
 		stepStatusFromConditions(p.Status.Steps.Execution.Conditions, agenticv1alpha1.AgenticRunConditionExecuted))
 	for _, ref := range p.Status.Steps.Execution.Results {
 		fmt.Fprintf(w, "  Result:          %s (outcome=%s)\n", ref.Name, ref.Outcome)
+		result := &agenticv1alpha1.ExecutionResult{}
+		available, err := o.getResult(ctx, p.Namespace, ref.Name, result)
+		if err != nil {
+			return err
+		}
+		if available {
+			if err := o.printExecutionResult(result); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Verification step
@@ -114,6 +133,16 @@ func (o *GetOptions) printDetail(p *agenticv1alpha1.AgenticRun) {
 		stepStatusFromConditions(p.Status.Steps.Verification.Conditions, agenticv1alpha1.AgenticRunConditionVerified))
 	for _, ref := range p.Status.Steps.Verification.Results {
 		fmt.Fprintf(w, "  Result:          %s (outcome=%s)\n", ref.Name, ref.Outcome)
+		result := &agenticv1alpha1.VerificationResult{}
+		available, err := o.getResult(ctx, p.Namespace, ref.Name, result)
+		if err != nil {
+			return err
+		}
+		if available {
+			if err := o.printVerificationResult(result.Status); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Escalation step
@@ -142,4 +171,5 @@ func (o *GetOptions) printDetail(p *agenticv1alpha1.AgenticRun) {
 		}
 		PrintTable(w, headers, rows)
 	}
+	return nil
 }
