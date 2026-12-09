@@ -89,6 +89,10 @@ test: fmt-check vet ## Run unit tests (main + api + cli modules) and upload cove
 test-e2e: test-configwatch-e2e ## Run e2e tests against a live cluster (operator must be running). See test/e2e/ for prereqs.
 	go test -tags=e2e ./test/e2e/... -count=1 -v -timeout 60m
 
+.PHONY: mc-product-e2e-setup
+mc-product-e2e-setup: ## Prepare one fresh OpenShift 5 cluster as hub and MCE self-spoke for mc-product-e2e. See run-e2e.md.
+	bash scripts/mc-e2e-setup.sh
+
 .PHONY: mc-product-e2e-preflight
 mc-product-e2e-preflight: ## Check two existing OpenShift clusters without creating a test run. See run-e2e.md.
 	go test -tags=mc_product_e2e -run '^TestPrerequisites$$' ./test/mc-product-e2e/ -count=1 -v -timeout 5m

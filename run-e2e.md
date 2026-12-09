@@ -202,3 +202,50 @@ finds multiple matching spokes, set `MC_SPOKE_NAME` to select one. Self-spoke
 runs can use the same kubeconfig for both variables, but do not validate
 connectivity between separate clusters. If cleanup fails, inspect the reported
 resources rather than deleting shared prerequisites.
+
+### Single-cluster MCE setup
+
+`make mc-product-e2e-setup` (`scripts/mc-e2e-setup.sh`) prepares one fresh
+OpenShift 5 cluster as both the hub and its own spoke, the topology a Konflux
+ephemeral cluster uses. It is idempotent; re-running converges.
+
+```bash
+export KUBECONFIG=/path/to/cluster-admin.kubeconfig   # static token or client certificate
+export IMG=<agentic operator image>                   # or SNAPSHOT + KONFLUX_COMPONENT_NAME
+export OPENAI_PROVIDER_KEY_PATH=/path/to/openai.key   # or SKIP_LLM_SETUP=true
+make mc-product-e2e-setup
+
+export MC_HUB_KUBECONFIG=$KUBECONFIG MC_SPOKE_KUBECONFIG=$KUBECONFIG MC_SPOKE_NAME=hub-self
+make mc-product-e2e
+```
+
+The script:
+
+1. Installs MCE, not ACM. It disables `local-cluster` and every component the
+   test does not use, keeping only `server-foundation`, `cluster-manager`,
+   `cluster-proxy-addon` and `managedserviceaccount` (about 800 MiB in total).
+   Override the list with `MCE_DISABLED_COMPONENTS`.
+2. Imports the cluster as ManagedCluster `hub-self` (`SPOKE_NAME`) and waits for
+   its `cluster-proxy`, `managed-serviceaccount` and `work-manager` add-ons.
+3. Deploys the agentic operator from this checkout with `IMG`, plus the sandbox
+   ConfigMap in bare-pod mode with `SANDBOX_IMAGE` (default: Konflux `:main`).
+   The sandbox is limited to 1 CPU and 1 GiB (`SANDBOX_CPU_LIMIT`,
+   `SANDBOX_MEMORY_LIMIT`); an unbounded sandbox can exhaust a small cluster.
+4. Deploys the hub controller and the alerts adapter (`ALERTS_ADAPTER_IMAGE`,
+   default: Konflux `:main`). Without `HUB_IMAGE`, it uses the Konflux image of
+   the newest lightspeed-hub `main` commit that has one, searching the last 20
+   commits. Hub manifests come from the commit the image was built from
+   (override with `HUB_REF`).
+5. Creates `HubConfig` in `mce` mode and waits for the discovered
+   `SpokeCluster/hub-self` to become Ready.
+6. Creates the OpenAI `LLMProvider`, `Agent/default` (model from
+   `test/models/model-versions.yaml`, or `E2E_MODEL`) and an all-Automatic
+   `ApprovalPolicy`.
+
+The Konflux pipeline `.tekton/integration-tests/pipelines/agentic-mc-e2e-pipeline.yaml`
+runs this setup and the test on a HyperShift cluster with one worker node.
+
+The alerts adapter keeps the hub's default empty receiver list, so it creates
+no runs during the test. The script fails if `HubConfig/cluster` already uses
+another registration mode; delete it first. Required tools: `oc`, `make`, `go`,
+`git`, `jq`.
