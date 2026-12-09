@@ -128,6 +128,16 @@ type AgentSpec struct {
 	// +kubebuilder:validation:Maximum=500
 	MaxTurns int32 `json:"maxTurns,omitempty"`
 
+	// maxOutputTokens is the maximum number of tokens the model may generate
+	// in a single response. Set it when the model identifier is a custom alias
+	// that the sandbox SDK does not recognise and the SDK's default output
+	// limit truncates large structured output. The value must not exceed what
+	// the backing model supports.
+	// When zero or omitted, the sandbox uses the SDK default for the model.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	MaxOutputTokens int32 `json:"maxOutputTokens,omitempty"`
+
 	// instructions provides optional per-step system and user instructions.
 	// When a field is non-empty it fully replaces the product built-in
 	// instructions for that step. Omitted or empty fields fall back to

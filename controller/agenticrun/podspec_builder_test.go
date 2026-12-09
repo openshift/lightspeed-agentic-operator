@@ -765,6 +765,36 @@ func TestBuild_NoReasoningConfig(t *testing.T) {
 	}
 }
 
+func TestBuild_MaxOutputTokens(t *testing.T) {
+	b := &PodSpecBuilder{}
+	agent := &agenticv1alpha1.Agent{Spec: agenticv1alpha1.AgentSpec{Model: "m", MaxOutputTokens: 16384}}
+	llm := testLLMProvider(agenticv1alpha1.LLMProviderAnthropic)
+
+	ps, err := b.Build(testBasePodSpec(), agent, llm, nil, nil, "analysis", "uid", "sa", "uid-test-run", "", 600, 200)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	env := envToMap(ps.Containers[0].Env)
+	if got := env["LIGHTSPEED_MAX_OUTPUT_TOKENS"]; got != "16384" {
+		t.Errorf("LIGHTSPEED_MAX_OUTPUT_TOKENS = %q, want 16384", got)
+	}
+}
+
+func TestBuild_NoMaxOutputTokens(t *testing.T) {
+	b := &PodSpecBuilder{}
+	agent := &agenticv1alpha1.Agent{Spec: agenticv1alpha1.AgentSpec{Model: "m"}}
+	llm := testLLMProvider(agenticv1alpha1.LLMProviderAnthropic)
+
+	ps, err := b.Build(testBasePodSpec(), agent, llm, nil, nil, "analysis", "uid", "sa", "uid-test-run", "", 600, 200)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	env := envToMap(ps.Containers[0].Env)
+	if _, ok := env["LIGHTSPEED_MAX_OUTPUT_TOKENS"]; ok {
+		t.Error("LIGHTSPEED_MAX_OUTPUT_TOKENS should not be set when absent")
+	}
+}
+
 func TestBuild_CredentialsSecretMounted(t *testing.T) {
 	b := &PodSpecBuilder{}
 	agent := &agenticv1alpha1.Agent{Spec: agenticv1alpha1.AgentSpec{Model: "m"}}
