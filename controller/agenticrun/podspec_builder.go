@@ -124,6 +124,13 @@ func (b *PodSpecBuilder) Build(
 	}
 	b.addProviderSpecificEnv(container, llm)
 
+	if agent.Spec.MaxOutputTokens > 0 {
+		container.Env = append(container.Env, corev1.EnvVar{
+			Name:  "LIGHTSPEED_MAX_OUTPUT_TOKENS",
+			Value: strconv.Itoa(int(agent.Spec.MaxOutputTokens)),
+		})
+	}
+
 	if len(agent.Spec.ReasoningConfig) > 0 {
 		rcJSON, err := json.Marshal(agent.Spec.ReasoningConfig)
 		if err != nil {
