@@ -287,6 +287,27 @@ section records the operator's share.
 - **T2** reuses the phase-transition assertions above (Pending → Analyzing →
   Proposed → Executing → Verifying → Completed) against a real hosted spoke with
   a real provider.
+- **T2 baseline reader RBAC (OLS-4632):** the same provider-backed run first
+  adds test-owned reader ClusterRoles to the selected SpokeCluster's
+  `spec.agentRBAC.additionalClusterRoles`, then requires for analysis,
+  execution and verification:
+  - one dedicated binding per eligible role, covering the stock
+    `cluster-reader` and `cluster-monitoring-view` defaults and the test roles;
+  - only the phase SA as subject;
+  - get/list access to the custom resources the test roles grant;
+  - execution-only writes.
+
+  The test roles grant PerformanceProfile and Tuned when the spoke serves them.
+  Otherwise (for example on HyperShift hosted clusters) the test creates a
+  per-run cluster-scoped CRD with one reader role, logs that PerformanceProfile
+  and Tuned were not inspected, and deletes the CRD at cleanup.
+  `MC_E2E_FORCE_PROBE_CRD=true` forces the CRD.
+
+  After completion, dedicated bindings are removed and pre-existing seed-SA
+  bindings are unchanged. Cleanup restores `spec.agentRBAC` exactly and deletes
+  the test roles. Preflight checks the hub API with a strict dry-run and reports
+  which custom resources will be inspected. Isolation between spokes, failure modes
+  and escalation are covered by hub and controller tests, not T2.
 - **Out of scope:** same boundary as the troubleshooting scenarios above —
   sandbox output quality and behavioral correctness of fixes.
 
