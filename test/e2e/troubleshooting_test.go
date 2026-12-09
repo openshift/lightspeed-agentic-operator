@@ -105,7 +105,7 @@ func TestTroubleshooting_PhaseTransitions(t *testing.T) {
 				if os.Getenv("E2E_DISCONNECTED") == "true" {
 					disconnected.ArchiveRun(t, run.Namespace, run.Name, string(run.UID))
 				} else {
-					archiveRunTemplogs(t, run)
+					archiveRunTemplogs(t, run, providerRunArtifactDir(run.Name))
 				}
 			})
 

@@ -315,6 +315,37 @@ artifacts/<provider>/
 
 The runner configures the collector with its Postgres backend, because the default `nop` pipeline drops records and does not expose the admin API used to export per-run records. Direct pod-log capture is best effort: sandbox pods may be removed immediately after completion, so persisted OTEL records are the primary diagnostic source.
 
+### Model compatibility smoke
+
+`make product-e2e-smoke` checks that each provider route still works with the models in the [model catalog](test/models/model-versions.yaml). It runs one analysis-only AgenticRun per (route, model) pair against the `smoke`-tagged troubleshooting scenario, and writes `smoke-summary.md` and `smoke-summary.json` to `ARTIFACT_DIR`. Each run replaces the `smoke/` tree and summary files from any earlier run in `ARTIFACT_DIR`. CI runs the whole matrix, which needs credentials for every route. Behavior, pass criteria and failure classes are specified in [product-e2e-testing.md](.ai/spec/what/product-e2e-testing.md#model-compatibility-smoke-ols-4817).
+
+#### Run locally against one provider
+
+Prerequisites:
+
+- `oc`, `make`, `go`, `jq`, `git` and `python3`, and an `oc` login as cluster-admin on a test cluster with outbound access to the provider API.
+- An operator image (`IMG`) and a real agentic sandbox image (`SANDBOX_IMAGE`). The runner rejects the mock agent. Konflux builds are tagged with their commit, for example `quay.io/redhat-user-workloads/crt-nshift-lightspeed-tenant/lightspeed-agentic-sandbox:<commit>`.
+- The credentials of the routes you select (see [Product E2E](#product-e2e-real-providers) for the variable of each route).
+
+```bash
+IMG=quay.io/.../lightspeed-agentic-operator:<commit> \
+SANDBOX_IMAGE=quay.io/.../lightspeed-agentic-sandbox:<commit> \
+OPENAI_PROVIDER_KEY_PATH=/path/to/openai-key \
+E2E_SMOKE_ROUTES=openai ARTIFACT_DIR="$PWD/artifacts" \
+make product-e2e-smoke
+```
+
+`E2E_SMOKE_ROUTES` runs the primary and extras of the listed routes only, and marks the summary as a partial run. It is for local runs; CI never sets it. One route takes about 10 to 15 minutes.
+
+The run deploys the operator (or reuses a running one) and removes it at the end. The scenario enables user workload monitoring, which stays enabled. On managed clusters (OSD, ROSA), the operator's ClusterRoleBindings cannot be deleted without elevated access and remain after the run.
+
+| Variable | Purpose |
+| --- | --- |
+| `SANDBOX_IMAGE` | Required: real agentic sandbox image. |
+| `E2E_SMOKE_ROUTES` | Local only: comma-separated routes to run, e.g. `openai`. |
+| `E2E_SMOKE_TIMEOUT` | Per-entry deadline (default `8m`). |
+| `ARTIFACT_DIR` | Where the summary and per-entry diagnostics are written. Credentials are redacted; if redaction fails, no artifacts are kept. |
+
 ### Disconnected Gemma product E2E
 
 `make product-e2e-disconnected` clones `lightspeed-service` at a verified full
