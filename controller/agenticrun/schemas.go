@@ -31,6 +31,12 @@ var schemaReplacer = strings.NewReplacer(
 // Each phase has a known response shape. For analysis, spec.analysisOutput
 // controls the base schema (Default or Minimal mode) and optionally injects
 // a custom schema as a required "components" property in each option.
+//
+// Portable string constraints: never combine pattern/format with
+// minLength/maxLength on one field. xgrammar drops the length
+// (mlc-ai/xgrammar#966) and some vLLM versions reject the request with HTTP 400.
+// Encode the length in the pattern instead, and state it in the description
+// (rbac namespace: DNS-1123 label, 1 + {0,61} + 1 = at most 63 characters).
 
 var AnalysisOutputSchema = json.RawMessage(schemaReplacer.Replace(`{
   "type": "object",
@@ -126,7 +132,7 @@ var AnalysisOutputSchema = json.RawMessage(schemaReplacer.Replace(`{
                 "items": {
                   "type": "object",
                   "properties": {
-                    "namespace": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 63, "description": "Target namespace for this rule. Must be a valid Kubernetes namespace name (lowercase alphanumeric and hyphens, no wildcards)." },
+                    "namespace": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", "description": "Target namespace for this rule. Must be a valid Kubernetes namespace name (lowercase alphanumeric and hyphens, at most 63 characters, no wildcards)." },
                     "apiGroups": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "API groups (e.g., '', 'apps', 'batch'). Use empty string '' for the core API group (pods, services, configmaps, etc.). Non-empty — if you cannot name the API group, omit the entire rule" },
                     "resources": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "description": "Resource types (e.g., 'pods', 'deployments', 'configmaps'). Non-empty — if you cannot name specific resources, omit the entire rule" },
                     "resourceNames": { "type": "array", "items": { "type": "string" }, "description": "Restrict to specific named resources. Omit to allow all resources of the given type" },

@@ -2,9 +2,14 @@ package agenticrun
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
@@ -331,7 +336,11 @@ func assertMaxLengthCoverage(t *testing.T, path string, crd *apiextensionsv1.JSO
 
 		if prop.Type == "string" && prop.MaxLength != nil {
 			llmMax, hasMax := llmProp["maxLength"]
-			if !hasMax {
+			pattern, hasPattern := llmProp["pattern"].(string)
+			if !hasMax && hasPattern {
+				// Length encoded in the pattern (portable form, see schemas.go).
+				assertPatternBoundsLength(t, childPath, pattern, *prop.MaxLength)
+			} else if !hasMax {
 				t.Errorf("maxLength drift at %s: CRD has maxLength=%d but LLM schema has no maxLength", childPath, *prop.MaxLength)
 			} else if num, ok := llmMax.(float64); ok && int64(num) != *prop.MaxLength {
 				t.Errorf("maxLength drift at %s: CRD maxLength=%d but LLM schema maxLength=%d", childPath, *prop.MaxLength, int64(num))
@@ -580,4 +589,119 @@ func TestSchemasCoverCRDRBACMinItems(t *testing.T) {
 	if comparedVersions == 0 {
 		t.Error("no CRD versions with an RBAC-bearing schema were compared; test ran no assertions")
 	}
+}
+
+// assertPatternBoundsLength checks the pattern accepts maxLen characters and
+// rejects maxLen+1.
+func assertPatternBoundsLength(t *testing.T, path, pattern string, maxLen int64) {
+	t.Helper()
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		t.Errorf("maxLength drift at %s: invalid pattern %q: %v", path, pattern, err)
+		return
+	}
+	atLimit := strings.Repeat("a", int(maxLen))
+	if !re.MatchString(atLimit) {
+		t.Errorf("maxLength drift at %s: pattern %q rejects a %d-character value allowed by the CRD", path, pattern, maxLen)
+	}
+	if re.MatchString(atLimit + "a") {
+		t.Errorf("maxLength drift at %s: pattern %q accepts %d characters, CRD maxLength=%d", path, pattern, maxLen+1, maxLen)
+	}
+}
+
+// TestBuiltInSchemasArePortable enforces the portable string constraints rule
+// in schemas.go. Remove once xgrammar enforces pattern + length
+// (mlc-ai/xgrammar#966) and supported vLLM versions can switch grammar
+// backends (vllm-project/vllm#67335).
+func TestBuiltInSchemasArePortable(t *testing.T) {
+	schemas := map[string]json.RawMessage{"minimal-analysis": MinimalAnalysisOutputSchema}
+	for name, s := range defaultOutputSchemas {
+		schemas[name] = s
+	}
+	for name, raw := range schemas {
+		var schema any
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			t.Fatalf("unmarshal %s schema: %v", name, err)
+		}
+		for _, path := range nonPortableStringConstraints(name, schema) {
+			t.Errorf("%s combines pattern/format with minLength/maxLength; encode the length in the pattern", path)
+		}
+	}
+}
+
+// TestNonPortableStringConstraints tests the guard, so a walker bug cannot hide
+// violations.
+func TestNonPortableStringConstraints(t *testing.T) {
+	cases := []struct {
+		name   string
+		schema string
+		want   []string
+	}{
+		{
+			name:   "pattern with maxLength",
+			schema: `{"type":"string","pattern":"^[a-z]+$","maxLength":63}`,
+			want:   []string{"s"},
+		},
+		{
+			name:   "format with minLength",
+			schema: `{"type":"object","properties":{"host":{"type":"string","format":"hostname","minLength":1}}}`,
+			want:   []string{"s.properties.host"},
+		},
+		{
+			name:   "nested in array items",
+			schema: `{"type":"array","items":{"type":"string","pattern":"^a$","maxLength":1}}`,
+			want:   []string{"s.items"},
+		},
+		{
+			name:   "length bound inside pattern",
+			schema: `{"type":"string","pattern":"^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"}`,
+		},
+		{
+			name:   "length without pattern",
+			schema: `{"type":"string","minLength":1,"maxLength":10}`,
+		},
+		{
+			// Property names are not keywords.
+			name:   "properties named like keywords",
+			schema: `{"type":"object","properties":{"pattern":{"type":"string"},"maxLength":{"type":"integer"}},"required":["pattern"]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var schema any
+			if err := json.Unmarshal([]byte(tc.schema), &schema); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			got := nonPortableStringConstraints("s", schema)
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// nonPortableStringConstraints returns paths of nodes that combine
+// pattern/format with minLength/maxLength. Keywords are matched by value type
+// (string pattern/format, numeric lengths), so properties named "pattern" or
+// "maxLength" are ignored.
+func nonPortableStringConstraints(path string, node any) []string {
+	var found []string
+	switch v := node.(type) {
+	case map[string]any:
+		_, hasPattern := v["pattern"].(string)
+		_, hasFormat := v["format"].(string)
+		_, hasMin := v["minLength"].(float64)
+		_, hasMax := v["maxLength"].(float64)
+		if (hasPattern || hasFormat) && (hasMin || hasMax) {
+			found = append(found, path)
+		}
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			found = append(found, nonPortableStringConstraints(path+"."+key, v[key])...)
+		}
+	case []any:
+		for i, child := range v {
+			found = append(found, nonPortableStringConstraints(path+"["+strconv.Itoa(i)+"]", child)...)
+		}
+	}
+	return found
 }
