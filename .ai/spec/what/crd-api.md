@@ -5,7 +5,7 @@ Kubernetes API surface for the agentic operator. **Lifecycle and gates** are in 
 ## Behavioral Rules
 
 1. **Group/version**: All kinds in this specification use API group `agentic.openshift.io` and version `v1alpha1`.
-2. **Scope — namespaced**: `AgenticRun`, `AgenticRunApproval`, `AnalysisResult`, `ExecutionResult`, `VerificationResult`, `EscalationResult` MUST be namespace-scoped; their `metadata.namespace` is the tenant/workload namespace.
+2. **Scope — namespaced**: `AgenticRun`, `AgenticRunApproval`, `AnalysisResult`, `ExecutionResult`, `VerificationResult`, `EscalationResult` MUST be namespace-scoped; their `metadata.namespace` is the namespace that holds the run and its paired objects. [PLANNED: OLS-5136] The operator acts only on instances in its install namespace (`--namespace` flag or `POD_NAMESPACE`; `openshift-lightspeed` by default). Instances in other namespaces are inert; see `run-lifecycle.md` rule 1a.
 3. **Scope — cluster**: `Agent`, `LLMProvider`, `ApprovalPolicy`, and `AgenticOLSConfig` MUST be cluster-scoped; `metadata.name` is the global identifier.
 4. **AgenticRun identity**: A `AgenticRun` MUST include required immutable fields per CEL: at minimum `spec.request` and `spec.analysis`. Omitting `spec.execution` or `spec.verification` means those steps do not exist for that run (see `run-lifecycle.md`).
 5. **AgenticRun — `spec.request`**: Human/agent input text; immutable after creation; max length enforced by validation.
@@ -122,6 +122,7 @@ Kubernetes API surface for the agentic operator. **Lifecycle and gates** are in 
 
 ## Planned Changes
 
+- [PLANNED: OLS-5136] The namespaced CRDs in rule 2 are authoritative only in the operator install namespace. Mitigates CVE-2026-133354; see `run-lifecycle.md` rule 1a and parent `ols/.ai/spec/what/agentic-security.md` § Run Namespace Scope.
 - [DONE: OLS-5065] `RBACRule.namespace` length bound moved into its pattern; see rule 36b.
 - [DONE: OLS-4136] Increased the bounded `DiagnosisResult.rootCause` length from 1024 to 8192 in the API/CRD and analysis output schemas; see rule 31a.
 - [PLANNED: OLS-2940] Autonomous workflow CRD migrations may rename or reshape fields; specs MUST be updated when `v1alpha1` changes.

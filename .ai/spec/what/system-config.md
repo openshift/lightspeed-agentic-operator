@@ -61,6 +61,8 @@ Primary enforcement so new runs never persist while the system is suspended. Spi
    Background cleanup MAY establish safety while preserving terminal `AdminActivatedWithErrors`.
    Known unverified remote work keeps safety false. Evidence requires `spec.targetCluster` to be set. Recorded sandbox claim references and a non-empty `agentic.openshift.io/rbac-namespaces` annotation count as evidence. An `Unknown` condition other than `Stopping` also counts as evidence. A target cluster alone is insufficient. The operator performs no remote discovery or verification.
 
+5g. [PLANNED: OLS-5136] **Affected-run scope**: The config controller's run inventory MUST list `AgenticRun` objects only in the operator install namespace. It MUST NOT write stop-acceptance markers to runs in other namespaces. Such runs MUST NOT count as Pending, Unverified, or unsaved-marker runs, and MUST NOT affect `Stopping`, `AdminActivated`/`AdminActivatedWithErrors`, or `SafeToResume`. A user who can create AgenticRuns only in other namespaces MUST NOT be able to delay activation or block resumption. See `run-lifecycle.md` rule 1a and parent `ols/.ai/spec/what/agentic-run-termination.md` rule 21a.
+
 ### Reconciler Integration
 
 12. **Watch and re-queue**: The run reconciler MUST watch `AgenticOLSConfig` and re-queue all non-terminal runs when the CR changes (same pattern as the existing `ApprovalPolicy` watch).
@@ -115,3 +117,4 @@ Primary enforcement so new runs never persist while the system is suspended. Spi
 - [PLANNED: OLS-3298] Per-run cancellation remains deferred; this global-suspension work adds no `spec.cancelled` field, cancellation-specific authorization, or new cancellation trigger. The shared run-level `Stopping` condition is used by global suspension.
 - [PLANNED: future] Extend admission-time blocking beyond `AgenticRun` CREATE (e.g. reject `AgenticRunApproval` updates while suspended) only if product needs require it.
 - [DONE: OLS-3295] Renamed `Proposal` references to `AgenticRun` in kill switch logic, CLI commands, and console display.
+- [PLANNED: OLS-5136] Limit the suspension run inventory to the operator install namespace (rule 5g).
