@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -34,16 +35,23 @@ type stepEvidence struct {
 	saUID, podUID, secretUID types.UID
 	podName                  string
 	readers                  map[string]types.UID
+	readerRoles              map[string]string // ClusterRole name -> dedicated binding name
 	roleUID, bindingUID      types.UID
 	podOK, tokenOK, accessOK bool
+	accessStarted            bool
 }
 
 func (s *stepEvidence) statusSummary() string {
 	if s == nil {
 		return "no run-matched watch evidence"
 	}
-	return fmt.Sprintf("sa=%t readers=%d pod=%t secret=%t mount=%t token=%t role=%t binding=%t access=%t",
-		s.saUID != "", len(s.readers), s.podUID != "", s.secretUID != "", s.podOK, s.tokenOK,
+	roles := make([]string, 0, len(s.readerRoles))
+	for role := range s.readerRoles {
+		roles = append(roles, role)
+	}
+	sort.Strings(roles)
+	return fmt.Sprintf("sa=%t readers=%d readerRoles=%v pod=%t secret=%t mount=%t token=%t role=%t binding=%t access=%t",
+		s.saUID != "", len(s.readers), roles, s.podUID != "", s.secretUID != "", s.podOK, s.tokenOK,
 		s.roleUID != "", s.bindingUID != "", s.accessOK)
 }
 
@@ -62,6 +70,7 @@ type observer struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	f        *fixture
+	baseline *baseline
 	spokeAPI *kubernetes.Clientset
 	hubAPI   *kubernetes.Clientset
 	steps    map[string]*stepEvidence
@@ -106,6 +115,13 @@ func newObserver(t *testing.T, c clusters) *observer {
 	}
 	o.consume(crb, "spoke reader CRB", o.onCRB)
 	return o
+}
+
+// expect makes the observer require the baseline roles in every phase; call before bind
+func (o *observer) expect(b *baseline) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.baseline = b
 }
 
 func (o *observer) bind(t *testing.T, f *fixture) {
@@ -211,7 +227,7 @@ func (o *observer) step(label string) (*stepEvidence, bool) {
 	}
 	s, ok := o.steps[label]
 	if !ok {
-		s = &stepEvidence{readers: map[string]types.UID{}}
+		s = &stepEvidence{readers: map[string]types.UID{}, readerRoles: map[string]string{}}
 		o.steps[label] = s
 	}
 	return s, true
@@ -258,15 +274,46 @@ func (o *observer) onCRB(obj interface{}) {
 	}
 	if step := stepOf(crb.Name); step != "" && strings.HasPrefix(crb.Name, "ls-reader-"+step+"-"+string(o.f.run.UID)+"-") {
 		s, _ := o.step(step)
-		if len(crb.Subjects) != 1 || crb.Subjects[0].Kind != rbacv1.ServiceAccountKind || crb.Subjects[0].Namespace != managedNamespace || crb.Subjects[0].Name != "ls-"+stepOf(crb.Name)+"-"+string(o.f.run.UID) || crb.RoleRef.Kind != "ClusterRole" {
+		if len(crb.Subjects) != 1 || crb.Subjects[0].Kind != rbacv1.ServiceAccountKind || crb.Subjects[0].Namespace != managedNamespace || crb.Subjects[0].Name != "ls-"+step+"-"+string(o.f.run.UID) || crb.RoleRef.Kind != clusterRoleKind || crb.RoleRef.APIGroup != rbacAPIGroup {
 			o.problems = append(o.problems, errors.New("spoke reader binding has an unexpected subject or role kind"))
 			return
 		}
+		if o.baseline != nil && !o.baseline.eligible[crb.RoleRef.Name] {
+			o.problems = append(o.problems, fmt.Errorf("spoke reader binding %s grants role %s, which no seed binding references", crb.Name, crb.RoleRef.Name))
+			return
+		}
+		if existing, ok := s.readerRoles[crb.RoleRef.Name]; ok && existing != crb.Name {
+			o.problems = append(o.problems, fmt.Errorf("%s step has duplicate reader bindings %s and %s for role %s", step, existing, crb.Name, crb.RoleRef.Name))
+			return
+		}
 		s.readers[crb.Name] = crb.UID
-		if len(s.readers) == 1 && stepOf(crb.Name) != "exe" {
-			go o.checkAccess(stepOf(crb.Name))
+		s.readerRoles[crb.RoleRef.Name] = crb.Name
+		o.maybeCheckAccess(step)
+	}
+}
+
+// readersComplete reports whether every expected baseline role has a dedicated
+// binding for the step; without a baseline any reader binding is enough
+func (o *observer) readersComplete(s *stepEvidence) bool {
+	if o.baseline == nil {
+		return len(s.readers) > 0
+	}
+	for _, role := range o.baseline.expectedRoles() {
+		if _, ok := s.readerRoles[role]; !ok {
+			return false
 		}
 	}
+	return true
+}
+
+// maybeCheckAccess starts the access check once the step's grants are complete; o.mu must be held
+func (o *observer) maybeCheckAccess(step string) {
+	s, ok := o.step(step)
+	if !ok || s.accessStarted || !o.readersComplete(s) || (step == "exe" && s.bindingUID == "") {
+		return
+	}
+	s.accessStarted = true
+	go o.checkAccess(step)
 }
 
 func (o *observer) onRole(obj interface{}) {
@@ -315,7 +362,7 @@ func (o *observer) onBinding(obj interface{}) {
 	}
 	s, _ := o.step("exe")
 	s.bindingUID = binding.UID
-	go o.checkAccess("exe")
+	o.maybeCheckAccess("exe")
 }
 
 func (o *observer) checkAccess(step string) {
@@ -326,16 +373,27 @@ func (o *observer) checkAccess(step string) {
 		return
 	}
 	user := "system:serviceaccount:" + managedNamespace + ":ls-" + step + "-" + string(f.run.UID)
-	for _, tc := range []struct {
+	type accessCase struct {
 		namespace string
 		verb      string
+		group     string
 		resource  string
 		allowed   bool
-	}{
-		{f.namespace.Name, "get", "configmaps", true},
-		{f.namespace.Name, "create", "configmaps", step == "exe"},
-		{managedNamespace, "create", "configmaps", false},
-	} {
+	}
+	cases := []accessCase{
+		{f.namespace.Name, "get", "", "configmaps", true},
+		{f.namespace.Name, "create", "", "configmaps", step == "exe"},
+		{managedNamespace, "create", "", "configmaps", false},
+	}
+	if o.baseline != nil {
+		// custom resources readable only through the administrator-added reader roles
+		for _, target := range o.baseline.targets {
+			for _, verb := range []string{"get", "list"} {
+				cases = append(cases, accessCase{"", verb, target.group, target.resource, true})
+			}
+		}
+	}
+	for _, tc := range cases {
 		ctx, cancel := context.WithTimeout(o.ctx, 20*time.Second)
 		err := wait.PollUntilContextTimeout(ctx, pollInterval, 20*time.Second, true, func(ctx context.Context) (bool, error) {
 			review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
@@ -346,7 +404,7 @@ func (o *observer) checkAccess(step string) {
 					"system:serviceaccounts:" + managedNamespace,
 					"system:authenticated",
 				},
-				ResourceAttributes: &authorizationv1.ResourceAttributes{Namespace: tc.namespace, Verb: tc.verb, Resource: tc.resource},
+				ResourceAttributes: &authorizationv1.ResourceAttributes{Namespace: tc.namespace, Verb: tc.verb, Group: tc.group, Resource: tc.resource},
 			}}
 			result, err := o.spokeAPI.AuthorizationV1().SubjectAccessReviews().Create(ctx, review, metav1.CreateOptions{})
 			if err != nil {
@@ -361,7 +419,7 @@ func (o *observer) checkAccess(step string) {
 		})
 		cancel()
 		if err != nil {
-			o.problem(fmt.Errorf("spoke %s SA %s %s permission in %s does not match expected scope: %w", step, tc.verb, tc.resource, tc.namespace, err))
+			o.problem(fmt.Errorf("spoke %s SA %s %s permission in %q does not match expected scope: %w", step, tc.verb, qualifiedResource(tc.group, tc.resource), tc.namespace, err))
 			return
 		}
 	}
@@ -369,6 +427,13 @@ func (o *observer) checkAccess(step string) {
 	defer o.mu.Unlock()
 	s, _ := o.step(step)
 	s.accessOK = true
+}
+
+func qualifiedResource(group, resource string) string {
+	if group == "" {
+		return resource
+	}
+	return resource + "." + group
 }
 
 // transientAPIError reports whether a Kubernetes API error is likely to succeed
@@ -497,7 +562,7 @@ func (o *observer) require(t *testing.T, step string) {
 		if s == nil {
 			return false, nil
 		}
-		good := s.saUID != "" && len(s.readers) > 0 && s.podUID != "" && s.secretUID != "" && s.podOK && s.tokenOK && s.accessOK
+		good := s.saUID != "" && o.readersComplete(s) && s.podUID != "" && s.secretUID != "" && s.podOK && s.tokenOK && s.accessOK
 		if step == "exe" {
 			good = good && s.roleUID != "" && s.bindingUID != ""
 		}

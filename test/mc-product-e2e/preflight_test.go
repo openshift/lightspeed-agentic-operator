@@ -16,6 +16,7 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -169,6 +170,8 @@ func checkPrerequisites(t *testing.T) clusters {
 		{hub, "", "pods", "list", hubNamespace},
 		{hub, "", "pods", "watch", hubNamespace},
 		{hub, "", "configmaps", "get", hubNamespace},
+		{hub, "hub.openshift.io", "spokeclusters", "get", ""},
+		{hub, "hub.openshift.io", "spokeclusters", "patch", ""},
 		{spoke, "authorization.k8s.io", "subjectaccessreviews", "create", ""},
 		{spoke, "", "namespaces", "create", ""},
 		{spoke, "", "namespaces", "get", ""},
@@ -180,6 +183,9 @@ func checkPrerequisites(t *testing.T) clusters {
 		{spoke, "rbac.authorization.k8s.io", "clusterrolebindings", "get", ""},
 		{spoke, "rbac.authorization.k8s.io", "clusterrolebindings", "list", ""},
 		{spoke, "rbac.authorization.k8s.io", "clusterrolebindings", "watch", ""},
+		{spoke, "rbac.authorization.k8s.io", "clusterroles", "create", ""},
+		{spoke, "rbac.authorization.k8s.io", "clusterroles", "get", ""},
+		{spoke, "rbac.authorization.k8s.io", "clusterroles", "delete", ""},
 		{spoke, "rbac.authorization.k8s.io", "roles", "get", ""},
 		{spoke, "rbac.authorization.k8s.io", "roles", "list", ""},
 		{spoke, "rbac.authorization.k8s.io", "roles", "watch", ""},
@@ -200,7 +206,51 @@ func checkPrerequisites(t *testing.T) clusters {
 		}
 	}
 
+	if err := baselinePrerequisites(t, ctx, hub, spoke, name); err != nil {
+		t.Fatal(err)
+	}
+
 	return clusters{hub: hub, spoke: spoke, name: name}
+}
+
+// baselinePrerequisites checks, without persisting changes, that the hub accepts
+// spoke reader role additions and reports which custom resources will be inspected
+func baselinePrerequisites(t *testing.T, ctx context.Context, hub, spoke client.Client, name string) error {
+	t.Helper()
+	registration := &unstructured.Unstructured{}
+	registration.SetGroupVersionKind(hubGVK("SpokeCluster"))
+	if err := hub.Get(ctx, types.NamespacedName{Name: name}, registration); err != nil {
+		return fmt.Errorf("get SpokeCluster/%s: %w", name, err)
+	}
+	patched := registration.DeepCopy()
+	if err := unstructured.SetNestedStringSlice(patched.Object, []string{"mc-e2e-preflight-reader"}, "spec", "agentRBAC", "additionalClusterRoles"); err != nil {
+		return err
+	}
+	// strict validation rejects the patch instead of pruning an unknown field
+	if err := hub.Patch(ctx, patched, client.MergeFrom(registration), client.DryRunAll, client.FieldValidation("Strict")); err != nil {
+		return fmt.Errorf("SpokeCluster/%s does not accept spec.agentRBAC.additionalClusterRoles; the hub needs OLS-4685 (dry-run: %w)", name, err)
+	}
+	probe, reason, err := useProbeCRD(spoke)
+	if err != nil {
+		return err
+	}
+	if !probe {
+		t.Log("custom resources: PerformanceProfile and Tuned")
+		return nil
+	}
+	t.Logf("custom resources: test CRD (%s)", reason)
+	for _, verb := range []string{"create", "get", "delete"} {
+		review := &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{
+			ResourceAttributes: &authorizationv1.ResourceAttributes{Group: "apiextensions.k8s.io", Resource: "customresourcedefinitions", Verb: verb},
+		}}
+		if err := spoke.Create(ctx, review); err != nil {
+			return fmt.Errorf("check %s customresourcedefinitions authorization: %w", verb, err)
+		}
+		if !review.Status.Allowed {
+			return fmt.Errorf("actor needs %s on customresourcedefinitions on the spoke for the test CRD", verb)
+		}
+	}
+	return nil
 }
 
 func requiredEnv(t *testing.T, key string) string {
@@ -350,7 +400,7 @@ func newClusterScheme() (*runtime.Scheme, error) {
 	s := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{
 		corev1.AddToScheme, appsv1.AddToScheme, authorizationv1.AddToScheme,
-		rbacv1.AddToScheme, agenticv1alpha1.AddToScheme,
+		rbacv1.AddToScheme, apiextensionsv1.AddToScheme, agenticv1alpha1.AddToScheme,
 	} {
 		if err := add(s); err != nil {
 			return nil, err
