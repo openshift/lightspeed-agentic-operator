@@ -2266,3 +2266,60 @@ func TestCopyResultStatus_TypeMismatch(t *testing.T) {
 		t.Error("mismatched types should not copy anything")
 	}
 }
+
+func TestReconcileIgnoresAgenticRunOutsideOperatorNamespace(t *testing.T) {
+	ctx := context.Background()
+	run := &agenticv1alpha1.AgenticRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "foreign", Namespace: "tenant-ns", UID: "foreign-uid"},
+		Spec: agenticv1alpha1.AgenticRunSpec{
+			Request:  "do not reconcile",
+			Analysis: agenticv1alpha1.AgenticRunStep{Agent: "default"},
+		},
+	}
+	fc := fake.NewClientBuilder().WithScheme(suspensionTestScheme()).WithObjects(run).WithStatusSubresource(&agenticv1alpha1.AgenticRun{}).Build()
+	r := &AgenticRunReconciler{Client: fc, APIReader: fc, Namespace: "operator-ns"}
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(run)}); err != nil {
+		t.Fatalf("reconcile foreign run: %v", err)
+	}
+
+	var got agenticv1alpha1.AgenticRun
+	if err := fc.Get(ctx, client.ObjectKeyFromObject(run), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Finalizers) != 0 {
+		t.Fatalf("foreign run finalizers = %v, want none", got.Finalizers)
+	}
+	if len(got.Status.Conditions) != 0 {
+		t.Fatalf("foreign run status conditions = %v, want none", got.Status.Conditions)
+	}
+}
+
+func TestResolveStepAgentReadsApprovalFromOperatorNamespace(t *testing.T) {
+	ctx := context.Background()
+	run := &agenticv1alpha1.AgenticRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run", Namespace: "tenant-ns"},
+		Spec:       agenticv1alpha1.AgenticRunSpec{Analysis: agenticv1alpha1.AgenticRunStep{Agent: "default"}},
+	}
+	approval := &agenticv1alpha1.AgenticRunApproval{
+		ObjectMeta: metav1.ObjectMeta{Name: "run", Namespace: "operator-ns"},
+		Spec: agenticv1alpha1.AgenticRunApprovalSpec{Stages: []agenticv1alpha1.ApprovalStage{
+			{
+				Type:     agenticv1alpha1.ApprovalStageAnalysis,
+				Analysis: &agenticv1alpha1.AnalysisApproval{Agent: "override"},
+			},
+		}},
+	}
+	defaultAgent := &agenticv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "default"}}
+	overrideAgent := &agenticv1alpha1.Agent{ObjectMeta: metav1.ObjectMeta{Name: "override"}}
+	fc := fake.NewClientBuilder().WithScheme(suspensionTestScheme()).WithObjects(run, approval, defaultAgent, overrideAgent).Build()
+	r := &AgenticRunReconciler{Client: fc, APIReader: fc, Namespace: "operator-ns"}
+
+	agent, err := r.resolveStepAgent(ctx, run, "analysis")
+	if err != nil {
+		t.Fatalf("resolveStepAgent: %v", err)
+	}
+	if agent.Name != "override" {
+		t.Fatalf("resolved agent = %q, want override from operator-namespace approval", agent.Name)
+	}
+}

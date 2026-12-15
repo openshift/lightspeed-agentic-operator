@@ -96,6 +96,10 @@ func (r *AgenticRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if r.APIReader == nil {
 		return ctrl.Result{}, fmt.Errorf("uncached API reader is required by the run controller")
 	}
+	if r.Namespace != "" && req.Namespace != r.Namespace {
+		log.V(1).Info("ignoring AgenticRun outside operator namespace", "namespace", req.Namespace, "operatorNamespace", r.Namespace)
+		return ctrl.Result{}, nil
+	}
 
 	var run agenticv1alpha1.AgenticRun
 	if err := r.APIReader.Get(ctx, req.NamespacedName, &run); err != nil {
@@ -392,7 +396,7 @@ func (r *AgenticRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	fanOutToActiveRuns := func(ctx context.Context, _ client.Object) []ctrl.Request {
 		var runs agenticv1alpha1.AgenticRunList
-		if err := r.List(ctx, &runs); err != nil {
+		if err := r.List(ctx, &runs, client.InNamespace(r.Namespace)); err != nil {
 			return nil
 		}
 		var reqs []ctrl.Request

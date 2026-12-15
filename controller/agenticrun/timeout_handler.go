@@ -264,7 +264,7 @@ func (r *AgenticRunReconciler) listSandboxPods(ctx context.Context, log logr.Log
 // the configured agent for the step and any approval overrides.
 func (r *AgenticRunReconciler) resolveStepAgent(ctx context.Context, run *agenticv1alpha1.AgenticRun, step string) (*agenticv1alpha1.Agent, error) {
 	var approval agenticv1alpha1.AgenticRunApproval
-	if err := r.Get(ctx, client.ObjectKey{Name: run.Name, Namespace: run.Namespace}, &approval); err != nil && !apierrors.IsNotFound(err) {
+	if err := r.Get(ctx, client.ObjectKey{Name: run.Name, Namespace: r.Namespace}, &approval); err != nil && !apierrors.IsNotFound(err) {
 		return nil, fmt.Errorf("get AgenticRunApproval: %w", err)
 	}
 	var agentName string
