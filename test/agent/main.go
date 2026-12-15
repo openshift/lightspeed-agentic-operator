@@ -20,12 +20,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -123,7 +128,7 @@ func main() {
 	flags := parseMockFlags(queryStr)
 	// Build stamp: if this line is absent from a sandbox pod's logs, the cluster
 	// is running a STALE mock image and the fix under test never ran. See OLS-3817.
-	log.Printf("mock-agent build=OLS-3817-verifyfail-via-option step=%s target_ns=%s query_len=%d verify_fail=%v omit_peak=%v",
+	log.Printf("mock-agent build=OLS-3817-verifyfail-via-option+OLS-5150-transient-retry step=%s target_ns=%s query_len=%d verify_fail=%v omit_peak=%v",
 		step, targetNS, len(query), flags.verifyFail, flags.omitPeak)
 
 	// Failure modes triggered by keywords in the query text.
@@ -146,10 +151,25 @@ func main() {
 	c := mustNewClient()
 	ctx := context.Background()
 	cr := newResultCR(step, tmplRaw)
-	if err := c.Create(ctx, cr); err != nil {
-		log.Fatalf("create %s %s/%s: %v", cr.GetObjectKind().GroupVersionKind().Kind, cr.GetNamespace(), cr.GetName(), err)
+	kind := cr.GetObjectKind().GroupVersionKind().Kind
+	// OLS-5150: retry transient pod→API-server network blips (TLS handshake
+	// timeouts, connection resets, EOF) so they don't fail the e2e step.
+	createErr := retryTransient(ctx, "create "+kind, func() error {
+		if err := c.Create(ctx, cr); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				// A previous attempt may have created the CR but lost the response
+				// in a network blip; adopt the existing object and continue.
+				log.Printf("create %s %s/%s: already exists — adopting", kind, cr.GetNamespace(), cr.GetName())
+				return c.Get(ctx, client.ObjectKeyFromObject(cr), cr)
+			}
+			return err
+		}
+		return nil
+	})
+	if createErr != nil {
+		log.Fatalf("create %s %s/%s: %v", kind, cr.GetNamespace(), cr.GetName(), createErr)
 	}
-	log.Printf("created %s %s/%s", cr.GetObjectKind().GroupVersionKind().Kind, cr.GetNamespace(), cr.GetName())
+	log.Printf("created %s %s/%s", kind, cr.GetNamespace(), cr.GetName())
 
 	if strings.Contains(queryStr, MockNoStatus) {
 		log.Println("MOCK_NO_STATUS: CR created without status patch — exiting 0")
@@ -157,7 +177,9 @@ func main() {
 	}
 
 	setStatus(cr, targetNS, flags)
-	if err := c.Status().Update(ctx, cr); err != nil {
+	if err := retryTransient(ctx, "update status", func() error {
+		return c.Status().Update(ctx, cr)
+	}); err != nil {
 		log.Fatalf("update status: %v", err)
 	}
 	log.Printf("status updated, step=%s — exiting 0", step)
@@ -239,6 +261,62 @@ func mustNewClient() client.Client {
 		log.Fatalf("create client: %v", err)
 	}
 	return c
+}
+
+// ---------------------------------------------------------------------------
+// Transient-network retry (OLS-5150)
+// ---------------------------------------------------------------------------
+
+const retryAttempts = 4
+
+// retryBackoff is the base backoff (2s, 4s, 8s across retries); a var so
+// tests can shorten it.
+var retryBackoff = 2 * time.Second
+
+// isTransient reports whether err is a network-level failure worth retrying:
+// timeouts (including net/http's TLS handshake timeout), connection
+// reset/refused/unreachable, and unexpected EOF. Definitive API rejections
+// (Forbidden, AlreadyExists, Invalid, ...) are not transient.
+func isTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return netErr.Timeout() || netErr.Temporary()
+	}
+	return false
+}
+
+// retryTransient runs op, retrying transient errors with exponential backoff
+// until it succeeds, returns a non-transient error, or attempts are exhausted.
+func retryTransient(ctx context.Context, what string, op func() error) error {
+	var err error
+	for attempt := 1; attempt <= retryAttempts; attempt++ {
+		if err = op(); err == nil {
+			if attempt > 1 {
+				log.Printf("%s: succeeded on attempt %d/%d", what, attempt, retryAttempts)
+			}
+			return nil
+		}
+		if !isTransient(err) || attempt == retryAttempts {
+			return err
+		}
+		backoff := retryBackoff << (attempt - 1)
+		log.Printf("%s: transient API error (attempt %d/%d), retrying in %s: %v", what, attempt, retryAttempts, backoff, err)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return err
 }
 
 // ---------------------------------------------------------------------------
