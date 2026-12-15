@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	agenticv1alpha1 "github.com/openshift/lightspeed-agentic-operator/api/v1alpha1"
 	"k8s.io/client-go/rest"
 )
 
@@ -37,6 +39,40 @@ func TestManagerOptions(t *testing.T) {
 	}
 	if managerOptions(":8080", ":8081", "local", false, false, "").LeaderElection {
 		t.Fatal("local development must be able to disable leader election")
+	}
+}
+
+func TestManagerOptionsScopesRunOwnedCachesToOperatorNamespace(t *testing.T) {
+	const namespace = "test-namespace"
+	opts := managerOptions(":8080", ":8081", namespace, false, false, "")
+	if opts.Cache.DefaultNamespaces != nil {
+		t.Fatal("manager cache must not use DefaultNamespaces; only run-owned resources are namespace scoped")
+	}
+	want := map[string]bool{
+		fmt.Sprintf("%T", &agenticv1alpha1.AgenticRun{}):         false,
+		fmt.Sprintf("%T", &agenticv1alpha1.AgenticRunApproval{}): false,
+		fmt.Sprintf("%T", &agenticv1alpha1.AnalysisResult{}):     false,
+		fmt.Sprintf("%T", &agenticv1alpha1.ExecutionResult{}):    false,
+		fmt.Sprintf("%T", &agenticv1alpha1.VerificationResult{}): false,
+		fmt.Sprintf("%T", &agenticv1alpha1.EscalationResult{}):   false,
+	}
+	for obj, byObject := range opts.Cache.ByObject {
+		key := fmt.Sprintf("%T", obj)
+		if _, ok := want[key]; !ok {
+			t.Fatalf("unexpected ByObject cache entry for %s", key)
+		}
+		if len(byObject.Namespaces) != 1 {
+			t.Fatalf("ByObject cache entry for %s has namespaces %v, want only %q", key, byObject.Namespaces, namespace)
+		}
+		if _, ok := byObject.Namespaces[namespace]; !ok {
+			t.Fatalf("ByObject cache entry for %s is not scoped to %q: %v", key, namespace, byObject.Namespaces)
+		}
+		want[key] = true
+	}
+	for key, found := range want {
+		if !found {
+			t.Fatalf("missing ByObject cache entry for %s", key)
+		}
 	}
 }
 

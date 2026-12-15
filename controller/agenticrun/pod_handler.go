@@ -114,7 +114,7 @@ func (r *AgenticRunReconciler) runForSandboxIdentity(ctx context.Context, runNam
 	}
 
 	var runs agenticv1alpha1.AgenticRunList
-	if err := r.APIReader.List(ctx, &runs); err != nil {
+	if err := r.APIReader.List(ctx, &runs, client.InNamespace(r.Namespace)); err != nil {
 		return nil, err
 	}
 	for i := range runs.Items {

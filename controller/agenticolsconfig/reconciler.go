@@ -79,6 +79,7 @@ type Reconciler struct {
 	EventRecorder record.EventRecorder
 	APIReader     client.Reader
 	Sandbox       *agenticrun.SandboxManager
+	Namespace     string
 	Now           func() time.Time
 }
 
@@ -373,7 +374,11 @@ func (r *Reconciler) reconcileSuspension(
 	var evidence activationEvidence
 
 	var runs agenticv1alpha1.AgenticRunList
-	if err := r.APIReader.List(passCtx, &runs); err != nil {
+	listOpts := []client.ListOption{}
+	if r.Namespace != "" {
+		listOpts = append(listOpts, client.InNamespace(r.Namespace))
+	}
+	if err := r.APIReader.List(passCtx, &runs, listOpts...); err != nil {
 		evidence.runInventoryErr = err
 		log.Error(err, "cannot read run inventory during global suspension")
 	} else if err := agenticrun.RequireCurrentActivation(passCtx, r.APIReader, activation); err != nil {

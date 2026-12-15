@@ -23,6 +23,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -199,6 +200,7 @@ func main() {
 		Client:        mgr.GetClient(),
 		APIReader:     apiReader,
 		Sandbox:       sandboxMgr,
+		Namespace:     namespace,
 		EventRecorder: mgr.GetEventRecorderFor("agenticolsconfig-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		log.Error(err, "unable to set up AgenticOLSConfig controller")
@@ -248,8 +250,17 @@ func main() {
 
 // managerOptions keeps local development defaults separate from deployed security settings.
 func managerOptions(metricsAddr, healthAddr, namespace string, leaderElect, secureMetrics bool, certDir string) ctrl.Options {
+	namespaceCache := cache.ByObject{Namespaces: map[string]cache.Config{namespace: {}}}
 	return ctrl.Options{
-		Scheme:                     scheme,
+		Scheme: scheme,
+		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
+			&agenticv1alpha1.AgenticRun{}:         namespaceCache,
+			&agenticv1alpha1.AgenticRunApproval{}: namespaceCache,
+			&agenticv1alpha1.AnalysisResult{}:     namespaceCache,
+			&agenticv1alpha1.ExecutionResult{}:    namespaceCache,
+			&agenticv1alpha1.VerificationResult{}: namespaceCache,
+			&agenticv1alpha1.EscalationResult{}:   namespaceCache,
+		}},
 		LeaderElection:             leaderElect,
 		LeaderElectionID:           "lightspeed-agentic-operator.agentic.openshift.io",
 		LeaderElectionNamespace:    namespace,

@@ -1632,3 +1632,18 @@ func TestSandboxClaimCreationTime(t *testing.T) {
 		}
 	})
 }
+
+func TestRunForSandboxIdentityIgnoresMatchingUIDOutsideOperatorNamespace(t *testing.T) {
+	ctx := context.Background()
+	foreign := &agenticv1alpha1.AgenticRun{ObjectMeta: metav1.ObjectMeta{Name: "same-run", Namespace: "tenant-ns", UID: "run-uid"}}
+	fc := fake.NewClientBuilder().WithScheme(suspensionTestScheme()).WithObjects(foreign).Build()
+	r := &AgenticRunReconciler{Client: fc, APIReader: fc, Namespace: "operator-ns"}
+
+	run, err := r.runForSandboxIdentity(ctx, "same-run", "run-uid")
+	if err != nil {
+		t.Fatalf("runForSandboxIdentity: %v", err)
+	}
+	if run != nil {
+		t.Fatalf("resolved foreign run %s/%s, want nil", run.Namespace, run.Name)
+	}
+}

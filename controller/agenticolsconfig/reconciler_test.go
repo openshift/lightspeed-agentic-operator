@@ -1688,3 +1688,30 @@ func findCondition(conditions []metav1.Condition, condType string) *metav1.Condi
 	}
 	return nil
 }
+
+func TestReconcileSuspensionIgnoresRunsOutsideOperatorNamespace(t *testing.T) {
+	start := time.Date(2026, 10, 26, 12, 30, 0, 0, time.UTC)
+	now := start.Add(time.Minute)
+	config := suspendedConfigAt(4, start, reasonStopping, metav1.ConditionFalse)
+	operatorRun := pendingAgenticRun("operator-run")
+	foreignRun := pendingAgenticRun("foreign-run")
+	foreignRun.Namespace = "tenant-ns"
+
+	r, fc, _, _, _ := newTestReconciler(t, &now, config, operatorRun, foreignRun)
+	r.Namespace = "default"
+	if _, err := reconcileOnce(r); err != nil {
+		t.Fatalf("reconcile suspension: %v", err)
+	}
+
+	operatorCurrent := getRun(t, fc, operatorRun.Name)
+	if marker := findCondition(operatorCurrent.Status.Conditions, agenticv1alpha1.AgenticRunConditionStopping); marker == nil {
+		t.Fatal("operator-namespace run did not receive stop marker")
+	}
+	foreignCurrent := &agenticv1alpha1.AgenticRun{}
+	if err := fc.Get(context.Background(), client.ObjectKey{Name: foreignRun.Name, Namespace: foreignRun.Namespace}, foreignCurrent); err != nil {
+		t.Fatal(err)
+	}
+	if marker := findCondition(foreignCurrent.Status.Conditions, agenticv1alpha1.AgenticRunConditionStopping); marker != nil {
+		t.Fatalf("foreign run received stop marker: %+v", marker)
+	}
+}
