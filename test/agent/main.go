@@ -20,13 +20,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -123,7 +129,7 @@ func main() {
 	flags := parseMockFlags(queryStr)
 	// Build stamp: if this line is absent from a sandbox pod's logs, the cluster
 	// is running a STALE mock image and the fix under test never ran. See OLS-3817.
-	log.Printf("mock-agent build=OLS-3817-verifyfail-via-option step=%s target_ns=%s query_len=%d verify_fail=%v omit_peak=%v",
+	log.Printf("mock-agent build=OLS-3817-verifyfail-via-option+OLS-5150-transient-retry step=%s target_ns=%s query_len=%d verify_fail=%v omit_peak=%v",
 		step, targetNS, len(query), flags.verifyFail, flags.omitPeak)
 
 	// Failure modes triggered by keywords in the query text.
@@ -146,8 +152,12 @@ func main() {
 	c := mustNewClient()
 	ctx := context.Background()
 	cr := newResultCR(step, tmplRaw)
-	if err := c.Create(ctx, cr); err != nil {
-		log.Fatalf("create %s %s/%s: %v", cr.GetObjectKind().GroupVersionKind().Kind, cr.GetNamespace(), cr.GetName(), err)
+	// OLS-5150: retry transient pod→API-server network blips (TLS handshake
+	// timeouts, connection resets, EOF) so they don't fail the e2e step.
+	cr, createErr := createResultCR(ctx, c, cr)
+	if createErr != nil {
+		kind := cr.GetObjectKind().GroupVersionKind().Kind
+		log.Fatalf("create %s %s/%s: %v", kind, cr.GetNamespace(), cr.GetName(), createErr)
 	}
 	log.Printf("created %s %s/%s", cr.GetObjectKind().GroupVersionKind().Kind, cr.GetNamespace(), cr.GetName())
 
@@ -156,8 +166,7 @@ func main() {
 		return
 	}
 
-	setStatus(cr, targetNS, flags)
-	if err := c.Status().Update(ctx, cr); err != nil {
+	if err := updateResultStatus(ctx, c, cr, func(o client.Object) { setStatus(o, targetNS, flags) }); err != nil {
 		log.Fatalf("update status: %v", err)
 	}
 	log.Printf("status updated, step=%s — exiting 0", step)
@@ -239,6 +248,141 @@ func mustNewClient() client.Client {
 		log.Fatalf("create client: %v", err)
 	}
 	return c
+}
+
+// ---------------------------------------------------------------------------
+// Transient-network retry (OLS-5150)
+// ---------------------------------------------------------------------------
+
+const retryAttempts = 4
+
+var (
+	// retryBackoff is the base backoff (2s, 4s, 8s across retries); a var so
+	// tests can shorten it.
+	retryBackoff = 2 * time.Second
+	// requestTimeout bounds each individual API request so a stalled
+	// connection returns control to the retry loop; it is independent of the
+	// retry budget. Also a var for tests.
+	requestTimeout = 30 * time.Second
+)
+
+// isTransient reports whether err is a network-level failure worth retrying:
+// timeouts (including net/http's TLS handshake timeout), connection
+// reset/refused/unreachable, and unexpected EOF. Definitive API rejections
+// (Forbidden, AlreadyExists, Invalid, ...) are not transient.
+func isTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return netErr.Timeout() || netErr.Temporary()
+	}
+	return false
+}
+
+// retryOnError runs op, retrying errors for which retryable returns true with
+// exponential backoff until op succeeds, returns a non-retryable error, or
+// attempts are exhausted.
+func retryOnError(ctx context.Context, what string, retryable func(error) bool, op func() error) error {
+	var err error
+	for attempt := 1; attempt <= retryAttempts; attempt++ {
+		if err = op(); err == nil {
+			if attempt > 1 {
+				log.Printf("%s: succeeded on attempt %d/%d", what, attempt, retryAttempts)
+			}
+			return nil
+		}
+		if !retryable(err) || attempt == retryAttempts {
+			return err
+		}
+		backoff := retryBackoff << (attempt - 1)
+		log.Printf("%s: transient API error (attempt %d/%d), retrying in %s: %v", what, attempt, retryAttempts, backoff, err)
+		select {
+		case <-time.After(backoff):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return err
+}
+
+// createResultCR creates cr, retrying transient network errors. When the CR
+// already exists it is adopted only if it belongs to this run (controller
+// owner UID match) — a previous attempt whose response was lost in a network
+// blip — so a name collision with another run still fails fast, as an
+// un-retried create would. The returned object (cr, or the adopted copy)
+// carries the server's resourceVersion and is ready for the status update.
+func createResultCR(ctx context.Context, c client.Client, cr client.Object) (client.Object, error) {
+	kind := cr.GetObjectKind().GroupVersionKind().Kind
+	obj := cr
+	err := retryOnError(ctx, "create "+kind, isTransient, func() error {
+		rctx, cancel := context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+		if err := c.Create(rctx, cr); err != nil {
+			if !apierrors.IsAlreadyExists(err) {
+				return err
+			}
+			existing := cr.DeepCopyObject().(client.Object)
+			gctx, gcancel := context.WithTimeout(ctx, requestTimeout)
+			defer gcancel()
+			if getErr := c.Get(gctx, client.ObjectKeyFromObject(cr), existing); getErr != nil {
+				return getErr
+			}
+			if controllerOwnerUID(existing) != controllerOwnerUID(cr) {
+				// Another run's Result with the same (63-char-truncated) name.
+				return err
+			}
+			log.Printf("create %s %s/%s: already exists with matching owner — adopting", kind, cr.GetNamespace(), cr.GetName())
+			obj = existing
+		}
+		return nil
+	})
+	return obj, err
+}
+
+// updateResultStatus applies the intended status via applyStatus and updates
+// the status subresource, retrying transient network errors. A Conflict means
+// the previous write may have committed but its response was lost mid-blip:
+// the object is refetched from the server, and the retry loop replays the
+// update with the status re-applied on the fresh object.
+func updateResultStatus(ctx context.Context, c client.Client, cr client.Object, applyStatus func(client.Object)) error {
+	obj := cr
+	retryable := func(err error) bool { return isTransient(err) || apierrors.IsConflict(err) }
+	return retryOnError(ctx, "update status", retryable, func() error {
+		applyStatus(obj)
+		rctx, cancel := context.WithTimeout(ctx, requestTimeout)
+		defer cancel()
+		err := c.Status().Update(rctx, obj)
+		if apierrors.IsConflict(err) {
+			log.Printf("update status: conflict — refreshing object and replaying")
+			fresh := cr.DeepCopyObject().(client.Object)
+			gctx, gcancel := context.WithTimeout(ctx, requestTimeout)
+			defer gcancel()
+			if getErr := c.Get(gctx, client.ObjectKeyFromObject(cr), fresh); getErr != nil {
+				return getErr
+			}
+			obj = fresh
+			return err // retryable: the next attempt replays on the fresh object
+		}
+		return err
+	})
+}
+
+// controllerOwnerUID returns the UID of the object's controlling owner, if any.
+func controllerOwnerUID(obj client.Object) types.UID {
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.Controller != nil && *ref.Controller {
+			return ref.UID
+		}
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------
