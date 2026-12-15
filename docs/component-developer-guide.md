@@ -19,7 +19,7 @@ Your Adapter                      Cluster Admin (Day 0)
     | creates                          | creates
     v                                  v
  AgenticRun ----analysis.agent----> Agent ----> LLMProvider
- (namespaced)                  (cluster-scoped)  (cluster-scoped)
+ (operator install namespace)  (cluster-scoped)  (cluster-scoped)
     |                                  |
     | spec.tools                       | creates
     v                                  v
@@ -27,9 +27,11 @@ Your Adapter                      Cluster Admin (Day 0)
  + Secrets                       (cluster-scoped singleton)
 ```
 
-Your adapter creates an `AgenticRun` in your namespace. The AgenticRun defines the workflow shape inline (which steps run and which agent handles each step) and provides your domain-specific tools (skills image, secrets). The operator resolves the agent, picks the right LLM provider, and runs the workflow.
+Your adapter creates an `AgenticRun` in the OpenShift Lightspeed agentic operator install namespace, usually `openshift-lightspeed`. The adapter itself may run in your product namespace, but the run object and any referenced runtime Secrets must live in the operator install namespace. The AgenticRun defines the workflow shape inline (which steps run and which agent handles each step) and provides your domain-specific tools (skills image, secrets). The operator resolves the agent, picks the right LLM provider, and runs the workflow.
 
 The operator also creates an `AgenticRunApproval` resource (1:1 with each AgenticRun) that tracks per-step approval state. Users approve or deny individual steps via the CLI, console, or direct API.
+
+`AgenticRun` resources created outside the operator install namespace are intentionally inert: they remain visible through the Kubernetes API, but the operator does not add finalizers, create approvals, start sandbox pods, create result resources, create run-scoped RBAC, or update status. This prevents users with ordinary namespace-scoped access in product namespaces from triggering privileged agentic reconciliation. See [AgenticRun namespace upgrade guidance](agenticrun-namespace-upgrade.md) for upgrade cleanup guidance for legacy out-of-namespace runs.
 
 You do not need to know how `LLMProvider`, `Agent`, or `ApprovalPolicy` work internally. You reference agents by name string only.
 
@@ -37,51 +39,67 @@ You do not need to know how `LLMProvider`, `Agent`, or `ApprovalPolicy` work int
 
 ### 1. Get RBAC access
 
-Ask the cluster admin to bind `lightspeed-component-owner` to your adapter's ServiceAccount:
+The OpenShift Lightspeed installation grants RBAC to the Lightspeed operator itself, but it cannot pre-bind every external adapter ServiceAccount. Your adapter installation must provide RBAC that lets the adapter create `AgenticRun` resources in the OpenShift Lightspeed agentic operator install namespace.
+
+If your adapter is installed by OLM, include equivalent permissions in the adapter's installation manifests. If your adapter is installed manually or by GitOps, the platform owner for the Lightspeed installation applies the Role and RoleBinding. The adapter ServiceAccount may remain in your product namespace; the Role and RoleBinding below are created in the operator install namespace and point back to your adapter's ServiceAccount:
 
 ```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: my-product-agenticrun-writer
+  namespace: openshift-lightspeed
+rules:
+  - apiGroups: ["agentic.openshift.io"]
+    resources: ["agenticruns"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: my-product-lightspeed-access
-  namespace: my-product-namespace
+  namespace: openshift-lightspeed
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: lightspeed-component-owner
+  kind: Role
+  name: my-product-agenticrun-writer
 subjects:
   - kind: ServiceAccount
     name: my-product-adapter
     namespace: my-product-namespace
 ```
 
-This grants your adapter permission to create and manage AgenticRuns in `my-product-namespace`.
+The `create` verb is required. The `get`, `list`, and `watch` verbs are useful when the adapter deduplicates or watches runs that it created. The `delete` verb is optional and should be granted only if the adapter is expected to delete its own runs. Creating runs in `my-product-namespace` is not enough: those runs are intentionally ignored by the operator.
 
-### 2. Ask the cluster admin to create runtime secrets
+### 2. Provide runtime secrets in the operator install namespace
 
-If your agent needs API tokens or credentials at runtime (e.g., an ACS API token, a GitHub PAT), the cluster admin creates these as Kubernetes Secrets in your namespace:
+If your agent needs API tokens or credentials at runtime (e.g., an ACS API token, a GitHub PAT), the adapter installation or the platform owner creates these as Kubernetes Secrets in the same namespace as the `AgenticRun`.
+
+Because the operator reconciles runs only in the operator install namespace, the Secret must also be in that namespace:
 
 ```yaml
 apiVersion: v1
 kind: Secret
 metadata:
   name: my-api-token
-  namespace: my-product-namespace
+  namespace: openshift-lightspeed
 type: Opaque
 stringData:
   token: "your-token-here"
 ```
 
-Your AgenticRun references these by name. AgenticRuns can only reference Secrets in their own namespace — Secrets are namespace-scoped resources and the operator enforces same-namespace references.
+Your AgenticRun references these by name. AgenticRuns can only reference Secrets in their own namespace — Secrets are namespace-scoped resources and the operator enforces same-namespace references. Secrets in the adapter's product namespace are not mounted into the sandbox for a run in `openshift-lightspeed`.
 
 ### 3. Create an AgenticRun
+
+The adapter creates the run in the operator install namespace:
 
 ```yaml
 apiVersion: agentic.openshift.io/v1alpha1
 kind: AgenticRun
 metadata:
   name: fix-my-issue-123
-  namespace: my-product-namespace
+  namespace: openshift-lightspeed
   labels:
     agentic.openshift.io/source: my-product
 spec:
@@ -106,7 +124,7 @@ spec:
             name: MY_API_TOKEN
 ```
 
-That's it. The operator picks it up and runs the workflow.
+That's it. The operator picks it up and runs the workflow because the run is in the install namespace. If the same object is created in `my-product-namespace`, it remains pending/inert and no workflow starts.
 
 ## Lifecycle
 
@@ -233,7 +251,7 @@ When `paths` is omitted, the entire image is mounted. When specified, only those
 
 ### Required secrets
 
-Declare secrets the agent needs at runtime. The cluster admin creates the actual Secret objects in your namespace.
+Declare secrets the agent needs at runtime. The adapter installation or the platform owner creates the actual Secret objects in the same namespace as the `AgenticRun`, which must be the operator install namespace for reconciled runs.
 
 ```yaml
 tools:
@@ -401,11 +419,11 @@ metadata:
 
 ## Building an adapter
 
-An adapter is any code that creates `AgenticRun` CRs in response to external events. Common patterns:
+An adapter is any code that creates `AgenticRun` CRs in the operator install namespace in response to external events. Common patterns:
 
 ### Webhook adapter
 
-Your product fires an HTTP webhook when it detects an issue. The adapter receives the webhook, translates the payload into an AgenticRun, and creates it via the Kubernetes API.
+Your product fires an HTTP webhook when it detects an issue. The adapter receives the webhook, translates the payload into an AgenticRun in the operator install namespace, and creates it via the Kubernetes API.
 
 ```go
 func handleViolation(w http.ResponseWriter, r *http.Request) {
@@ -415,7 +433,7 @@ func handleViolation(w http.ResponseWriter, r *http.Request) {
     run := &v1alpha1.AgenticRun{
         ObjectMeta: metav1.ObjectMeta{
             GenerateName: "acs-fix-",
-            Namespace:    "stackrox",
+            Namespace:    "openshift-lightspeed",
             Labels: map[string]string{
                 "agentic.openshift.io/source": "acs",
             },
@@ -448,11 +466,11 @@ func handleViolation(w http.ResponseWriter, r *http.Request) {
 
 ### AlertManager adapter
 
-An AlertManager adapter is an external webhook server that receives AlertManager notifications and creates AgenticRuns. Like any other adapter, it runs independently from the operator — the operator only reconciles the resulting AgenticRun CRs.
+An AlertManager adapter is an external webhook server that receives AlertManager notifications and creates AgenticRuns in the operator install namespace. Like any other adapter, it runs independently from the operator — the operator only reconciles the resulting AgenticRun CRs in that namespace.
 
 ### Controller / watch adapter
 
-Write a Kubernetes controller that watches your product's resources and creates AgenticRuns when conditions are met:
+Write a Kubernetes controller that watches your product's resources and creates AgenticRuns in the operator install namespace when conditions are met:
 
 ```go
 func (r *MyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -461,6 +479,7 @@ func (r *MyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 
     if myResource.NeedsRemediation() {
         run := buildAgenticRun(myResource)
+        run.Namespace = "openshift-lightspeed"
         r.Create(ctx, run)
     }
     return ctrl.Result{}, nil
@@ -471,22 +490,29 @@ func (r *MyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Re
 
 The platform does not deduplicate AgenticRuns automatically. Your adapter should implement deduplication to avoid creating multiple runs for the same issue. Common strategies:
 
-- **Name-based:** Use a deterministic name derived from the issue (e.g., `acs-fix-nginx-cve-2024-1234`). Kubernetes will reject the create if an AgenticRun with that name already exists.
-- **Label-based:** Before creating, list AgenticRuns with matching labels and check for active (non-terminal) ones.
+- **Name-based:** Use a deterministic name derived from the issue (e.g., `acs-fix-nginx-cve-2024-1234`). Kubernetes will reject the create if an AgenticRun with that name already exists in the operator install namespace.
+- **Label-based:** Before creating, list AgenticRuns in the operator install namespace with matching labels and check for active (non-terminal) ones.
 - **Cooldown:** Track when the last AgenticRun was created for a given issue and skip if within a cooldown window.
 
 ## Secret isolation
 
-AgenticRuns can only reference Secrets in their own namespace. An AgenticRun in namespace `stackrox` cannot access a Secret in namespace `openshift-cluster-version`. Secrets are namespace-scoped resources and the operator enforces same-namespace references.
+AgenticRuns can only reference Secrets in their own namespace. Because the operator reconciles AgenticRuns only in its install namespace, component-owned runtime Secrets must be copied or created there before the run starts. Secrets are namespace-scoped resources and the operator enforces same-namespace references.
+
+For example, an adapter running in `stackrox` creates the run in `openshift-lightspeed`. The referenced Secret must also be in `openshift-lightspeed`:
 
 ```
-stackrox/                          openshift-cluster-version/
-  Secret: acs-api-token              Secret: github-token
-  AgenticRun: fix-nginx-cve            AgenticRun: upgrade-risk
-    tools.requiredSecrets:             tools.requiredSecrets:
-      - acs-api-token    <-- OK          - github-token    <-- OK
-      - github-token     <-- DENIED      - acs-api-token   <-- DENIED
+openshift-lightspeed/
+  AgenticRun: fix-nginx-cve
+    tools.requiredSecrets:
+      - name: acs-api-token
+  Secret: acs-api-token        <-- mounted into the run sandbox
+
+stackrox/
+  ServiceAccount: stackrox-adapter
+  Secret: acs-api-token        <-- not visible to the AgenticRun above
 ```
+
+A Secret with the same name in the adapter's namespace does not satisfy the run's `requiredSecrets` entry. The Secret must exist in the namespace where the `AgenticRun` object exists.
 
 ## What your adapter does NOT do
 
