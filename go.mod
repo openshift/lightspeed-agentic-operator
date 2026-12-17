@@ -3,7 +3,7 @@ module github.com/openshift/lightspeed-agentic-operator
 go 1.26.10
 
 require (
-	github.com/openshift/lightspeed-agentic-operator/api v0.0.0-20261216200511-9333284f3d97
+	github.com/openshift/lightspeed-agentic-operator/api v0.0.0-20261217025519-b750999c5c04
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/spf13/cobra v1.10.2
