@@ -38,6 +38,7 @@ Behavioral specification for how workflow steps run inside ephemeral **sandboxes
     | `LIGHTSPEED_PROVIDER_REGION` | When provider=`vertex` or `bedrock` | `googleCloudVertex.region` or `awsBedrock.region` (passed as-is) |
     | `LIGHTSPEED_PROVIDER_API_VERSION` | When provider=`azure` | `azureOpenAI.apiVersion` (passed as-is) |
     | `LIGHTSPEED_REASONING_CONFIG` | When `Agent.spec.reasoningConfig` is set | `Agent.spec.reasoningConfig` serialized as JSON string |
+    | `LIGHTSPEED_MAX_OUTPUT_TOKENS` | When `Agent.spec.maxOutputTokens` is set | `Agent.spec.maxOutputTokens` as a decimal string |
     | `LIGHTSPEED_AGENT_TIMEOUT_SECONDS` | Yes [PLANNED: OLS-3743] | Effective timeout for this step: selected `Agent.spec.timeouts` field or operator default |
     | `LIGHTSPEED_AGENT_MAX_TURNS` | Yes [PLANNED: OLS-3743] | `Agent.spec.maxTurns`, defaulting to 200 when omitted |
     | `LIGHTSPEED_TOOL_OUTPUT_INSPECTION_ENABLED` | Yes [PLANNED: OLS-3928] | `tool-output-inspection-enabled` from `lightspeed-agentic-configuration` |
@@ -153,7 +154,7 @@ Behavioral specification for how workflow steps run inside ephemeral **sandboxes
 - `spec.tools` (`SkillsSource`, `MCPServerConfig`, `SecretRequirement`) as the run-level tools source for every sandbox step [DONE: OLS-4060]
 - `RBACRule.namespace` values and RBAC materialization targets
 - `spec.analysisOutput` (analysis schema behavior)
-- `Agent.spec.model` → `LIGHTSPEED_MODEL`, `LLMProvider.spec.type` → `LIGHTSPEED_PROVIDER`, `LLMProvider.spec.*.credentialsSecret` (envFrom + volume mount), optional `LIGHTSPEED_PROVIDER_URL`, `LIGHTSPEED_PROVIDER_PROJECT`, `LIGHTSPEED_PROVIDER_REGION`, `LIGHTSPEED_PROVIDER_API_VERSION`, `LIGHTSPEED_MODEL_PROVIDER` (see rule 16a); [PLANNED: OLS-3052] `spec.watsonx.projectID` maps to `LIGHTSPEED_PROVIDER_PROJECT`; `Agent.spec.reasoningConfig` → `LIGHTSPEED_REASONING_CONFIG`
+- `Agent.spec.model` → `LIGHTSPEED_MODEL`, `LLMProvider.spec.type` → `LIGHTSPEED_PROVIDER`, `LLMProvider.spec.*.credentialsSecret` (envFrom + volume mount), optional `LIGHTSPEED_PROVIDER_URL`, `LIGHTSPEED_PROVIDER_PROJECT`, `LIGHTSPEED_PROVIDER_REGION`, `LIGHTSPEED_PROVIDER_API_VERSION`, `LIGHTSPEED_MODEL_PROVIDER` (see rule 16a); [PLANNED: OLS-3052] `spec.watsonx.projectID` maps to `LIGHTSPEED_PROVIDER_PROJECT`; `Agent.spec.reasoningConfig` → `LIGHTSPEED_REASONING_CONFIG`, `Agent.spec.maxOutputTokens` → `LIGHTSPEED_MAX_OUTPUT_TOKENS`
 - `AgenticRun` annotation `agentic.openshift.io/rbac-namespaces` (RBAC scope for cleanup, set by `SandboxManager.Create`)
 - `AgenticRun` finalizer string `agentic.openshift.io/execution-rbac-cleanup` (triggers `ReleaseSandboxes` on deletion)
 
