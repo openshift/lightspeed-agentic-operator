@@ -1,0 +1,348 @@
+---
+apiVersion: tekton.dev/v1beta1
+kind: Pipeline
+metadata:
+  name: agentic-mc-e2e-pipeline
+spec:
+  description: |
+    Runs the multicluster T2 E2E test (make mc-product-e2e) on a Konflux HyperShift
+    ephemeral OpenShift 5 cluster with a single worker node. The cluster is both the
+    hub and its own spoke (hub-self) in MCE mode:
+
+      1. scripts/mc-e2e-setup.sh installs MCE with unused components disabled, imports
+         the cluster, deploys the operator from SNAPSHOT, the newest lightspeed-hub main
+         build (or hub-image), the OpenAI LLMProvider/Agent and an all-Automatic
+         ApprovalPolicy.
+      2. make mc-product-e2e runs one provider-backed AgenticRun against hub-self and
+         verifies spoke identity, scoped execution RBAC, baseline reader RBAC and cleanup.
+
+    The IntegrationTestScenario that references this pipeline is managed outside this
+    repository.
+  params:
+    - name: SNAPSHOT
+      description: The JSON string representing the snapshot of the application under test.
+      default: '{"components": [{"name":"test-app", "containerImage": "quay.io/example/repo:latest"}]}'
+      type: string
+    - name: test-name
+      description: The name of the test corresponding to a defined Konflux integration test.
+      default: agentic-mc-e2e
+      type: string
+    - name: namespace
+      description: Namespace for the operator and the hub.
+      default: openshift-lightspeed
+      type: string
+    - name: component-name
+      description: lightspeed-agentic-operator component in the Konflux snapshot.
+      default: lightspeed-agentic-operator
+      type: string
+    - name: openshift-version-prefix
+      description: OpenShift minor version to provision. The multicluster test requires OpenShift 5.
+      default: '5.0'
+      type: string
+    - name: hub-image
+      description: lightspeed-hub controller image. Empty selects the newest lightspeed-hub main commit with a Konflux image.
+      default: ''
+      type: string
+    - name: llm-model
+      description: OpenAI model for Agent/default. Empty selects the openai primary in test/models/model-versions.yaml.
+      default: ''
+      type: string
+  tasks:
+    - name: get-snapshot-components
+      params:
+        - name: SNAPSHOT
+          value: $(params.SNAPSHOT)
+        - name: component-name
+          value: $(params.component-name)
+      taskSpec:
+        params:
+          - name: SNAPSHOT
+            type: string
+          - name: component-name
+            type: string
+        results:
+          - name: commit
+            value: $(steps.extract.results.commit)
+          - name: operator-image
+            value: $(steps.extract.results.operator-image)
+          - name: sandbox-image
+            value: $(steps.extract.results.sandbox-image)
+          - name: alerts-adapter-image
+            value: $(steps.extract.results.alerts-adapter-image)
+        steps:
+          - name: extract
+            image: quay.io/konflux-qe-incubator/konflux-qe-tools:latest
+            env:
+              - name: SNAPSHOT
+                value: $(params.SNAPSHOT)
+              - name: COMPONENT_NAME
+                value: $(params.component-name)
+            results:
+              - name: commit
+                type: string
+              - name: operator-image
+                type: string
+              - name: sandbox-image
+                type: string
+              - name: alerts-adapter-image
+                type: string
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              component="$(jq -ce --arg name "${COMPONENT_NAME}" '
+                [.components[] | select(.name == $name)] |
+                if length == 1 then .[0] else error("Expected exactly one operator component") end |
+                if (.containerImage | type) != "string" or (.containerImage | length) == 0 then error("Missing operator image")
+                elif (.source.git.revision | type) != "string" then error("Missing operator revision")
+                elif (.source.git.revision | test("^[0-9a-fA-F]{40}$") | not) then error("Expected a full commit SHA")
+                else . end' <<< "${SNAPSHOT}")"
+              # Optional components; empty selects the Konflux :main default in mc-e2e-setup.sh.
+              image_of() {
+                jq -r --arg name "$1" '[.components[] | select(.name == $name) | .containerImage][0] // ""' <<< "${SNAPSHOT}"
+              }
+              printf '%s' "$(jq -r '.source.git.revision' <<< "${component}")" > "$(step.results.commit.path)"
+              printf '%s' "$(jq -r '.containerImage' <<< "${component}")" > "$(step.results.operator-image.path)"
+              printf '%s' "$(image_of lightspeed-agentic-sandbox)" > "$(step.results.sandbox-image.path)"
+              printf '%s' "$(image_of lightspeed-agentic-alerts-adapter)" > "$(step.results.alerts-adapter-image.path)"
+              echo "commit:         $(cat "$(step.results.commit.path)")"
+              echo "operator:       $(cat "$(step.results.operator-image.path)")"
+              echo "sandbox:        $(cat "$(step.results.sandbox-image.path)")"
+              echo "alerts adapter: $(cat "$(step.results.alerts-adapter-image.path)")"
+    - name: provision-ephemeral-cluster
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: https://github.com/openshift/konflux-tasks
+          - name: revision
+            value: main
+          - name: pathInRepo
+            value: tasks/provision-ephemeral-cluster/0.1/provision-ephemeral-cluster.yaml
+      params:
+        - name: ownerName
+          value: $(context.pipelineRun.name)
+        - name: ownerUid
+          value: $(context.pipelineRun.uid)
+        - name: workflow
+          value: hypershift-hostedcluster-workflow
+        - name: clusterProfile
+          value: aws-konflux-prod
+        # One worker hosts MCE, the hub, the operator and the sandboxes.
+        - name: env
+          value: '{"COMPUTE_NODE_TYPE": "m5.2xlarge", "HYPERSHIFT_NODE_COUNT": "1", "HOSTED_MANAGEMENT_CLUSTER": "hosted-mgmt2"}'
+        - name: releases
+          value: '{"latest":{"release":{"channel":"stable","version":"$(params.openshift-version-prefix)","architecture":"multi"}}}'
+      runAfter:
+        - get-snapshot-components
+    - name: mc-e2e
+      description: Prepare the cluster as hub and MCE self-spoke, then run the multicluster T2 E2E test.
+      runAfter:
+        - provision-ephemeral-cluster
+      params:
+        - name: commit
+          value: $(tasks.get-snapshot-components.results.commit)
+        - name: operator-image
+          value: $(tasks.get-snapshot-components.results.operator-image)
+        - name: sandbox-image
+          value: $(tasks.get-snapshot-components.results.sandbox-image)
+        - name: alerts-adapter-image
+          value: $(tasks.get-snapshot-components.results.alerts-adapter-image)
+        - name: hub-image
+          value: $(params.hub-image)
+        - name: llm-model
+          value: $(params.llm-model)
+        - name: namespace
+          value: $(params.namespace)
+        - name: artifact-run-name
+          value: $(context.pipelineRun.name)
+        - name: clusterCredentialsSecretRef
+          value: $(tasks.provision-ephemeral-cluster.results.secretRef)
+      taskSpec:
+        params:
+          - name: commit
+            type: string
+          - name: operator-image
+            type: string
+          - name: sandbox-image
+            type: string
+          - name: alerts-adapter-image
+            type: string
+          - name: hub-image
+            type: string
+          - name: llm-model
+            type: string
+          - name: namespace
+            type: string
+          - name: artifact-run-name
+            type: string
+          - name: clusterCredentialsSecretRef
+            type: string
+        volumes:
+          - name: cluster-credentials
+            secret:
+              secretName: $(params.clusterCredentialsSecretRef)
+          - name: openai-creds
+            secret:
+              secretName: openai
+          - name: ols-konflux-artifacts-bot-creds
+            secret:
+              secretName: ols-konflux-artifacts-bot
+        steps:
+          - name: setup-and-test
+            onError: continue
+            image: registry.redhat.io/openshift4/ose-cli-rhel9:v4.22
+            resources:
+              requests:
+                cpu: '1'
+                memory: 4Gi
+              limits:
+                memory: 8Gi
+            volumeMounts:
+              - name: cluster-credentials
+                mountPath: /credentials
+              - name: openai-creds
+                mountPath: /var/run/credentials/openai
+            env:
+              - name: COMMIT
+                value: $(params.commit)
+              - name: IMG
+                value: $(params.operator-image)
+              - name: SANDBOX_IMAGE
+                value: $(params.sandbox-image)
+              - name: ALERTS_ADAPTER_IMAGE
+                value: $(params.alerts-adapter-image)
+              - name: HUB_IMAGE
+                value: $(params.hub-image)
+              - name: E2E_MODEL
+                value: $(params.llm-model)
+              - name: OPERATOR_NAMESPACE
+                value: $(params.namespace)
+              - name: OPENAI_PROVIDER_KEY_PATH
+                value: /var/run/credentials/openai/token
+              - name: ARTIFACT_DIR
+                value: /workspace/konflux-artifacts
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              dnf -y install jq git make golang >/dev/null
+              mkdir -p "${ARTIFACT_DIR}"
+
+              # The setup script imports the cluster with this kubeconfig; keep a private copy.
+              install -m 600 /credentials/kubeconfig /workspace/kubeconfig
+              export KUBECONFIG=/workspace/kubeconfig
+
+              git init -q /workspace/repo
+              cd /workspace/repo
+              git fetch -q --depth=1 https://github.com/openshift/lightspeed-agentic-operator.git "${COMMIT}"
+              git checkout -q --detach FETCH_HEAD
+              git log -1 --oneline
+
+              echo "=== make mc-product-e2e-setup ==="
+              make mc-product-e2e-setup 2>&1 | tee "${ARTIFACT_DIR}/mc-product-e2e-setup.log"
+
+              echo "=== make mc-product-e2e ==="
+              export MC_HUB_KUBECONFIG="${KUBECONFIG}"
+              export MC_SPOKE_KUBECONFIG="${KUBECONFIG}"
+              export MC_SPOKE_NAME=hub-self
+              make mc-product-e2e 2>&1 | tee "${ARTIFACT_DIR}/mc-product-e2e.log"
+          - name: gather-cluster-resources
+            onError: continue
+            image: registry.redhat.io/openshift4/ose-cli-rhel9:v4.22
+            volumeMounts:
+              - name: cluster-credentials
+                mountPath: /credentials
+            env:
+              - name: KUBECONFIG
+                value: /credentials/kubeconfig
+              - name: ARTIFACT_DIR
+                value: /workspace/konflux-artifacts
+              - name: NAMESPACE
+                value: $(params.namespace)
+            script: |
+              #!/usr/bin/env bash
+              # Best effort: no Secrets are collected.
+              set -uo pipefail
+              out="${ARTIFACT_DIR}/cluster"
+              mkdir -p "${out}"
+              dump() { local file="$1"; shift; "$@" > "${out}/${file}" 2>&1 || true; }
+              dump clusterversion.yaml        oc get clusterversion -o yaml
+              dump nodes.txt                  oc get nodes -o wide
+              dump node-usage.txt             oc adm top nodes
+              dump pod-usage.txt              oc adm top pods -A --sort-by=memory
+              dump not-running-pods.txt       oc get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded -o wide
+              dump multiclusterengine.yaml    oc get multiclusterengine -o yaml
+              dump managedclusters.yaml       oc get managedcluster -o yaml
+              dump managedclusteraddons.txt   oc get managedclusteraddon -A
+              dump hubconfig.yaml             oc get hubconfig -o yaml
+              dump spokeclusters.yaml         oc get spokecluster -o yaml
+              dump agenticruns.yaml           oc get agenticrun -A -o yaml
+              dump results.yaml               oc get analysisresults,executionresults,verificationresults,escalationresults -A -o yaml
+              dump agents.yaml                oc get agent,llmprovider,approvalpolicy -o yaml
+              dump agentic-config.yaml        oc get configmap lightspeed-agentic-configuration -n "${NAMESPACE}" -o yaml
+              dump reader-bindings.txt        oc get clusterrolebinding -o wide
+              dump test-crds.txt              oc get crd -o name
+              dump lightspeed-pods.txt        oc get pods -n "${NAMESPACE}" -o wide
+              dump lightspeed-events.txt      oc get events -n "${NAMESPACE}" --sort-by=.lastTimestamp
+              dump agentic-operator.log       oc logs -n "${NAMESPACE}" deploy/controller-manager --all-containers
+              dump hub-controller.log         oc logs -n "${NAMESPACE}" deploy/lightspeed-hub-controller-manager --all-containers
+              dump alerts-adapter.log         oc logs -n "${NAMESPACE}" deploy/lightspeed-hub-alerts-adapter --all-containers
+              for pod in $(oc get pods -n "${NAMESPACE}" -o name 2>/dev/null | grep '^pod/ls-' | cut -d/ -f2); do
+                dump "sandbox-${pod}.log" oc logs -n "${NAMESPACE}" "${pod}" --all-containers
+              done
+              ls -la "${out}"
+          - name: list-artifacts
+            onError: continue
+            image: quay.io/konflux-qe-incubator/konflux-qe-tools:latest
+            workingDir: /workspace/konflux-artifacts
+            script: |
+              #!/bin/bash
+              ls -laR /workspace/konflux-artifacts
+          - name: push-artifacts
+            timeout: 15m
+            onError: continue
+            ref:
+              resolver: git
+              params:
+                - name: url
+                  value: https://github.com/konflux-ci/tekton-integration-catalog.git
+                - name: revision
+                  value: main
+                - name: pathInRepo
+                  value: stepactions/secure-push-oci/0.1/secure-push-oci.yaml
+            params:
+              - name: workdir-path
+                value: /workspace/konflux-artifacts
+              - name: oci-ref
+                value: quay.io/openshift-lightspeed/ols-operator-artifacts:agentic-mc-e2e-$(params.artifact-run-name)
+              - name: credentials-volume-name
+                value: ols-konflux-artifacts-bot-creds
+          - name: fail-if-any-step-failed
+            ref:
+              resolver: git
+              params:
+                - name: url
+                  value: https://github.com/konflux-ci/tekton-integration-catalog.git
+                - name: revision
+                  value: main
+                - name: pathInRepo
+                  value: stepactions/fail-if-any-step-failed/0.1/fail-if-any-step-failed.yaml
+  finally:
+    - name: export-logs-for-retention
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: https://github.com/konflux-ci/tekton-integration-catalog.git
+          - name: revision
+            value: main
+          - name: pathInRepo
+            value: tasks/export-logs/0.1/export-logs-to-quay.yaml
+      params:
+        - name: pipeline-run-name
+          value: $(context.pipelineRun.name)
+        - name: namespace
+          value: $(context.pipelineRun.namespace)
+        - name: quay-repo
+          value: quay.io/openshift-lightspeed/ols-operator-artifacts
+        - name: artifact-credentials-secret
+          value: ols-konflux-artifacts-bot
