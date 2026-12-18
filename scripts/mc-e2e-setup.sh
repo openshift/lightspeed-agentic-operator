@@ -12,7 +12,7 @@
 #      ConfigMap in bare-pod mode.
 #   4. The lightspeed-hub controller, from the commit HUB_IMAGE was built from
 #      (default: the newest lightspeed-hub main commit with a Konflux image).
-#   5. HubConfig in mce mode -> discovered SpokeCluster.
+#   5. HubConfig/cluster enables MCE discovery of the imported spoke.
 #   6. LLM provider, Agent "default" and an all-Automatic ApprovalPolicy.
 #
 # The hub's alerts adapter keeps its default empty receiver list, so it never
@@ -372,22 +372,16 @@ deploy_hub() {
 }
 
 # ---------------------------------------------------------------------------
-# 6. HubConfig (mce) and the discovered SpokeCluster
+# 6. HubConfig and the discovered SpokeCluster
 # ---------------------------------------------------------------------------
 configure_hubconfig() {
-    log_info "=== Configuring HubConfig (mce) and waiting for SpokeCluster/${SPOKE_NAME} ==="
-    local mode
-    mode="$(oc get hubconfig cluster -o jsonpath='{.spec.clusterRegistryMode}' 2>/dev/null || true)"
-    if [[ -n "$mode" && "$mode" != "mce" ]]; then
-        die "HubConfig/cluster exists with clusterRegistryMode=${mode}; delete it before running this setup"
-    fi
+    log_info "=== Enabling MCE discovery and waiting for SpokeCluster/${SPOKE_NAME} ==="
     oc apply -f - >/dev/null <<EOF
 apiVersion: hub.openshift.io/v1alpha1
 kind: HubConfig
 metadata:
   name: cluster
-spec:
-  clusterRegistryMode: mce
+spec: {}
 EOF
     wait_for "SpokeCluster/${SPOKE_NAME} discovered" 600 oc get spokecluster "$SPOKE_NAME"
     local cond
