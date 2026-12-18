@@ -361,10 +361,12 @@ section records the operator's share.
 ### Single-cluster MCE setup (OLS-4687)
 
 `make mc-product-e2e-setup` (`scripts/mc-e2e-setup.sh`) prepares one fresh
-OpenShift 5 cluster as the hub and its own spoke (`hub-self`) in MCE mode, for
-local runs and Konflux ephemeral clusters. It installs MCE with every component
-the hub does not need disabled, imports the cluster, and deploys the agentic
-operator, the hub, the LLM fixtures and an all-Automatic approval policy. Sandbox
+OpenShift 5 cluster as the hub and its own spoke (`hub-self`) for local runs and
+Konflux ephemeral clusters. It installs MCE with unused components disabled and
+imports `hub-self` as an MCE `ManagedCluster`. After deploying the agentic operator
+and the hub, it applies `HubConfig/cluster` with `spec: {}` to enable discovery
+of all eligible managed clusters, including `hub-self`. It then deploys the LLM
+fixtures and an all-Automatic approval policy. Sandbox
 Pods are resource-limited because the hub, MCE and sandboxes share the cluster.
 Without the alerts adapter enabled, the setup creates no runs of its own.
 See `run-e2e.md`.
