@@ -97,6 +97,7 @@ type AgentInstructions struct {
 }
 
 // AgentSpec defines the desired state of Agent.
+// +kubebuilder:validation:XValidation:rule="!has(self.contextWindow) || !has(self.maxOutputTokens) || self.maxOutputTokens < self.contextWindow",message="maxOutputTokens must be less than contextWindow"
 type AgentSpec struct {
 	// llmProvider references a cluster-scoped LLMProvider CR that supplies the
 	// LLM backend for this agent tier.
@@ -127,6 +128,14 @@ type AgentSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=500
 	MaxTurns int32 `json:"maxTurns,omitempty"`
+
+	// contextWindow is the model's total context window in tokens, from the
+	// model card. Set it when the sandbox SDK does not recognize the model name.
+	// The value must not exceed what the backing model supports.
+	// When omitted, the sandbox uses the SDK default for the model.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	ContextWindow int32 `json:"contextWindow,omitempty"`
 
 	// maxOutputTokens is the maximum number of tokens the model may generate
 	// in a single response. Set it when the model identifier is a custom alias

@@ -124,6 +124,13 @@ func (b *PodSpecBuilder) Build(
 	}
 	b.addProviderSpecificEnv(container, llm)
 
+	if agent.Spec.ContextWindow > 0 {
+		container.Env = append(container.Env, corev1.EnvVar{
+			Name:  "LIGHTSPEED_CONTEXT_WINDOW",
+			Value: strconv.Itoa(int(agent.Spec.ContextWindow)),
+		})
+	}
+
 	if agent.Spec.MaxOutputTokens > 0 {
 		container.Env = append(container.Env, corev1.EnvVar{
 			Name:  "LIGHTSPEED_MAX_OUTPUT_TOKENS",
