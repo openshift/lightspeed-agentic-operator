@@ -1,6 +1,6 @@
 module github.com/openshift/lightspeed-agentic-operator
 
-go 1.26.10
+go 1.26.12
 
 require (
 	github.com/openshift/lightspeed-agentic-operator/api v0.0.0-20261225052140-0d81de2f71e7
