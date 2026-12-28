@@ -282,6 +282,17 @@ func (s *SandboxAgentCaller) ReleaseSandboxWorkloads(ctx context.Context, run *a
 			firstErr = err
 		}
 	}
+
+	// The cleanup above finds RBAC only through recorded claim names and the
+	// rbac-namespaces annotation. On deletion, also remove the run's hub reader
+	// and execution RBAC by label, so a missing claim name or annotation cannot
+	// leave it behind. Spoke runs are excluded: their reader and execution RBAC
+	// live on the spoke, and the spoke path uses deterministic names. [OLS-3266]
+	if !run.DeletionTimestamp.IsZero() && run.Spec.TargetCluster == "" {
+		if err := deleteRunRBACByLabel(ctx, s.APIReader, s.K8sClient, string(run.UID)); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	return firstErr
 }
 
